@@ -28,7 +28,24 @@ fn run_cli(arguments: &[&str], stdin_text: &str) -> Output {
 fn reads_and_formats_stdin(#[case] arguments: &[&str], #[case] snapshot: &str) {
     let output = run_cli(arguments, PATCH);
     assert!(output.status.success());
+    assert!(output.stderr.is_empty());
     insta::assert_snapshot!(snapshot, String::from_utf8(output.stdout).unwrap());
+}
+
+#[rstest]
+#[case::table(&["--file", "-"], &["--file", "-", "--stderr"])]
+#[case::stat(&["--file", "-", "--stat"], &["--file", "-", "--stat", "--stderr"])]
+fn sends_counts_to_stderr_when_requested(
+    #[case] stdout_arguments: &[&str],
+    #[case] stderr_arguments: &[&str],
+) {
+    let stdout_output = run_cli(stdout_arguments, PATCH);
+    let stderr_output = run_cli(stderr_arguments, PATCH);
+
+    assert!(stdout_output.status.success());
+    assert!(stderr_output.status.success());
+    assert!(stderr_output.stdout.is_empty());
+    assert_eq!(stderr_output.stderr, stdout_output.stdout);
 }
 
 #[test]

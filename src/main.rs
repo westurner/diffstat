@@ -14,6 +14,10 @@ struct Args {
     /// Print Git-style diffstat bars instead of the count table.
     #[arg(long)]
     stat: bool,
+
+    /// Print change counts to standard error instead of standard output.
+    #[arg(long)]
+    stderr: bool,
 }
 
 fn main() {
@@ -37,6 +41,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Format::Table
     };
-    print!("{}", format(&parse(&patch), output_format));
+    let output = format(&parse(&patch), output_format);
+    if args.stderr {
+        eprint!("{output}");
+    } else {
+        print!("{output}");
+    }
     Ok(())
 }
