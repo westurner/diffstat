@@ -4,15 +4,36 @@ use std::process::{Command, Output, Stdio};
 use rstest::rstest;
 
 const PATCH: &str = "--- old.txt\n+++ new.txt\n@@ -0,0 +1 @@\n+line\n";
+const COLOR_PATCH: &str = "--- old.txt\n+++ new.txt\n@@ -1 +1 @@\n-old\n+new\n";
+const BINARY_PATCH: &str =
+    "diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n";
+const MULTI_FILE_PATCH: &str = concat!(
+    "diff --git a/docs/guide.md b/docs/guide.md\n",
+    "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -0,0 +1 @@\n+guide\n",
+    "diff --git a/src/lib.rs b/src/lib.rs\n",
+    "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+source\n",
+    "diff --git a/README.md b/README.md\n",
+    "--- a/README.md\n+++ b/README.md\n@@ -0,0 +1 @@\n+readme\n",
+);
 
 fn run_cli(arguments: &[&str], stdin_text: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_diffstat"))
+    run_cli_with_env(arguments, stdin_text, &[])
+}
+
+fn run_cli_with_env(arguments: &[&str], stdin_text: &str, environment: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_diffstat"));
+    command
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(arguments)
+        .env_remove("FORCE_COLOR")
+        .env_remove("NO_COLOR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start diffstat");
+        .stderr(Stdio::piped());
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("start diffstat");
     child
         .stdin
         .take()
@@ -33,19 +54,241 @@ fn reads_and_formats_stdin(#[case] arguments: &[&str], #[case] snapshot: &str) {
 }
 
 #[rstest]
-#[case::table(&["--file", "-"], &["--file", "-", "--stderr"])]
-#[case::stat(&["--file", "-", "--stat"], &["--file", "-", "--stat", "--stderr"])]
-fn sends_counts_to_stderr_when_requested(
-    #[case] stdout_arguments: &[&str],
-    #[case] stderr_arguments: &[&str],
+#[case::table(
+    &["--file", "-"],
+    "new.txt\n",
+    "Insertions  Deletions\n         1          0\n1 files changed, 1 insertions(+), 0 deletions(-)\n"
+)]
+#[case::stat(
+    &["--file", "-", "--stat"],
+    "new.txt\n",
+    "1 +\n1 file changed, 1 insertion(+), 0 deletions(-)\n"
+)]
+fn splits_paths_and_counts(
+    #[case] base_arguments: &[&str],
+    #[case] expected_paths: &str,
+    #[case] expected_counts: &str,
 ) {
-    let stdout_output = run_cli(stdout_arguments, PATCH);
-    let stderr_output = run_cli(stderr_arguments, PATCH);
+    for flag in ["--stderr", "--print-counts-to-stderr"] {
+        let arguments = base_arguments
+            .iter()
+            .copied()
+            .chain([flag])
+            .collect::<Vec<_>>();
+        let output = run_cli(&arguments, PATCH);
 
-    assert!(stdout_output.status.success());
-    assert!(stderr_output.status.success());
-    assert!(stderr_output.stdout.is_empty());
-    assert_eq!(stderr_output.stderr, stdout_output.stdout);
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_paths);
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), expected_counts);
+    }
+}
+
+#[test]
+fn split_output_handles_empty_diff() {
+    let output = run_cli(&["--file", "-", "--print-counts-to-stderr"], "");
+
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "No file changes found.\n"
+    );
+}
+
+#[test]
+fn split_output_keeps_binary_file_name_on_stdout() {
+    let binary_patch = "diff --git a/image.png b/image.png\nGIT binary patch\nliteral 0\n";
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--stat",
+            "--color=always",
+            "--print-counts-to-stderr",
+        ],
+        binary_patch,
+    );
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "image.png\n");
+    let counts = String::from_utf8(output.stderr).unwrap();
+    assert!(counts.starts_with("Bin\n"));
+    assert!(counts.contains("1 file changed"));
+}
+
+#[test]
+fn split_output_colors_nonbinary_table_counts() {
+    let output = run_cli(
+        &["--file", "-", "--color=always", "--print-counts-to-stderr"],
+        COLOR_PATCH,
+    );
+
+    assert!(output.status.success());
+    let counts = String::from_utf8_lossy(&output.stderr);
+    assert!(counts.contains("\x1b[32m1\x1b[0m"));
+    assert!(counts.contains("\x1b[31m1\x1b[0m"));
+}
+
+#[test]
+fn split_output_keeps_binary_table_counts_plain() {
+    let output = run_cli(
+        &["--file", "-", "--color=always", "--print-counts-to-stderr"],
+        BINARY_PATCH,
+    );
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "image.png\n");
+    let counts = String::from_utf8_lossy(&output.stderr);
+    let binary_row = counts.lines().nth(1).expect("binary table count row");
+    assert!(binary_row.contains("binary"));
+    assert!(!binary_row.contains("\x1b["));
+}
+
+#[rstest]
+#[case::short_exclude(
+    &["--file", "-", "-x", "*.md"],
+    &["src/lib.rs"],
+    &["docs/guide.md", "README.md"]
+)]
+#[case::long_exclude_from(
+    &["--file", "-", "--exclude-from", "tests/fixtures/filter-patterns.txt"],
+    &["src/lib.rs"],
+    &["docs/guide.md", "README.md"]
+)]
+#[case::long_include(
+    &["--file", "-", "--include=src/*.rs"],
+    &["src/lib.rs"],
+    &["docs/guide.md", "README.md"]
+)]
+#[case::short_include_from(
+    &["--file", "-", "-I", "tests/fixtures/filter-patterns.txt"],
+    &["docs/guide.md", "README.md"],
+    &["src/lib.rs"]
+)]
+fn filters_files(
+    #[case] arguments: &[&str],
+    #[case] included_paths: &[&str],
+    #[case] excluded_paths: &[&str],
+) {
+    let output = run_cli(arguments, MULTI_FILE_PATCH);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let report = String::from_utf8(output.stdout).unwrap();
+    for path in included_paths {
+        assert!(report.contains(path), "expected {path} in:\n{report}");
+    }
+    for path in excluded_paths {
+        assert!(
+            !report.contains(path),
+            "did not expect {path} in:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn exclusions_take_precedence_over_inclusions() {
+    let output = run_cli(
+        &["--file", "-", "-i", "*.md", "-x", "README.md"],
+        MULTI_FILE_PATCH,
+    );
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("docs/guide.md"));
+    assert!(!report.contains("README.md"));
+    assert!(!report.contains("src/lib.rs"));
+}
+
+#[rstest]
+#[case::table(
+    &["--file", "-", "--color=always"],
+    "\x1b[32m1\x1b[0m",
+    "\x1b[31m1\x1b[0m"
+)]
+#[case::stat(
+    &["--file", "-", "--stat", "--color=always"],
+    "\x1b[32m+\x1b[0m",
+    "\x1b[31m-\x1b[0m"
+)]
+fn explicitly_colors_additions_and_deletions(
+    #[case] arguments: &[&str],
+    #[case] green: &str,
+    #[case] red: &str,
+) {
+    let output = run_cli(arguments, COLOR_PATCH);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains(green),
+        "missing green output in:\n{report:?}"
+    );
+    assert!(report.contains(red), "missing red output in:\n{report:?}");
+}
+
+#[test]
+fn bare_color_uses_auto_and_is_plain_when_piped() {
+    let output = run_cli(&["--file", "-", "--color"], COLOR_PATCH);
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("\x1b["));
+}
+
+#[test]
+fn force_color_enables_auto_color() {
+    let output = run_cli_with_env(&["--file", "-"], COLOR_PATCH, &[("FORCE_COLOR", "1")]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\x1b[32m"));
+}
+
+#[test]
+fn force_color_zero_keeps_auto_output_plain() {
+    let output = run_cli_with_env(&["--file", "-"], COLOR_PATCH, &[("FORCE_COLOR", "0")]);
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("\x1b["));
+}
+
+#[test]
+fn empty_force_color_keeps_auto_output_plain() {
+    let output = run_cli_with_env(&["--file", "-"], COLOR_PATCH, &[("FORCE_COLOR", "")]);
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("\x1b["));
+}
+
+#[test]
+fn no_color_disables_auto_even_when_force_color_is_set() {
+    let output = run_cli_with_env(
+        &["--file", "-"],
+        COLOR_PATCH,
+        &[("FORCE_COLOR", "1"), ("NO_COLOR", "1")],
+    );
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("\x1b["));
+}
+
+#[test]
+fn explicit_color_choices_override_environment() {
+    let always = run_cli_with_env(
+        &["--file", "-", "--color=always"],
+        COLOR_PATCH,
+        &[("NO_COLOR", "1")],
+    );
+    let never = run_cli_with_env(
+        &["--file", "-", "--color=never"],
+        COLOR_PATCH,
+        &[("FORCE_COLOR", "1")],
+    );
+    assert!(always.status.success());
+    assert!(never.status.success());
+    assert!(String::from_utf8_lossy(&always.stdout).contains("\x1b[32m"));
+    assert!(!String::from_utf8_lossy(&never.stdout).contains("\x1b["));
+}
+
+#[test]
+fn does_not_color_binary_table_counts() {
+    let output = run_cli(&["--file", "-", "--color=always"], BINARY_PATCH);
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    let binary_row = report.lines().nth(1).expect("binary table row");
+    assert!(binary_row.contains("binary"));
+    assert!(!binary_row.contains("\x1b["));
 }
 
 #[test]

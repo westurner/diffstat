@@ -176,10 +176,93 @@ pub fn parse(input: &str) -> Vec<FileStat> {
 
 /// Render file statistics using the selected output layout.
 pub fn format(files: &[FileStat], output_format: Format) -> String {
+    format_with_color(files, output_format, false)
+}
+
+/// Render file statistics, optionally coloring additions and deletions.
+///
+/// Additions are green and deletions are red when `color` is enabled.
+pub fn format_with_color(files: &[FileStat], output_format: Format, color: bool) -> String {
     match output_format {
-        Format::Table => format_table(files),
-        Format::Stat => format_stat(files),
+        Format::Table => format_table_with_color(files, color),
+        Format::Stat => format_stat_with_color(files, color),
     }
+}
+
+/// Render file paths separately from their change counts.
+///
+/// The returned path string is intended for standard output and the returned
+/// count string for standard error. Count formatting, summaries, and optional
+/// color match [`format_with_color`].
+pub fn format_split_with_color(
+    files: &[FileStat],
+    output_format: Format,
+    color: bool,
+) -> (String, String) {
+    if files.is_empty() {
+        return (String::new(), "No file changes found.\n".to_owned());
+    }
+
+    let mut paths = String::new();
+    let mut counts = String::new();
+    match output_format {
+        Format::Table => {
+            writeln!(&mut counts, "{:>10}  {:>9}", "Insertions", "Deletions").unwrap();
+            for file in files {
+                writeln!(&mut paths, "{}", file.path).unwrap();
+                let additions = if file.binary {
+                    "binary".to_owned()
+                } else {
+                    file.additions.to_string()
+                };
+                let deletions = if file.binary {
+                    "binary".to_owned()
+                } else {
+                    file.deletions.to_string()
+                };
+                write_aligned(
+                    &mut counts,
+                    &additions,
+                    10,
+                    (color && !file.binary).then_some("32"),
+                );
+                counts.push_str("  ");
+                write_aligned(
+                    &mut counts,
+                    &deletions,
+                    9,
+                    (color && !file.binary).then_some("31"),
+                );
+                counts.push('\n');
+            }
+        }
+        Format::Stat => {
+            let count_width = files
+                .iter()
+                .map(|file| {
+                    if file.binary {
+                        3
+                    } else {
+                        file.changed_lines().to_string().len()
+                    }
+                })
+                .max()
+                .unwrap_or(1);
+            for file in files {
+                writeln!(&mut paths, "{}", file.path).unwrap();
+                let count = if file.binary {
+                    "Bin".to_owned()
+                } else {
+                    file.changed_lines().to_string()
+                };
+                write!(&mut counts, "{:>count_width$}", count).unwrap();
+                write_stat_bar(&mut counts, file, color);
+                counts.push('\n');
+            }
+        }
+    }
+    write_summary(&mut counts, files, output_format == Format::Stat, color);
+    (paths, counts)
 }
 
 /// Render a table of per-file insertion and deletion counts.
@@ -187,6 +270,10 @@ pub fn format(files: &[FileStat], output_format: Format) -> String {
 /// Binary files are labeled as binary, and a summary row is appended. If
 /// `files` is empty, the output reports that no changes were found.
 pub fn format_table(files: &[FileStat]) -> String {
+    format_table_with_color(files, false)
+}
+
+fn format_table_with_color(files: &[FileStat], color: bool) -> String {
     if files.is_empty() {
         return "No file changes found.\n".to_owned();
     }
@@ -216,15 +303,24 @@ pub fn format_table(files: &[FileStat]) -> String {
         } else {
             file.deletions.to_string()
         };
-        writeln!(
-            output,
-            "{:<path_width$}  {:>10}  {:>9}",
-            file.path, additions, deletions
-        )
-        .unwrap();
+        write!(output, "{:<path_width$}  ", file.path).unwrap();
+        write_aligned(
+            &mut output,
+            &additions,
+            10,
+            (color && !file.binary).then_some("32"),
+        );
+        output.push_str("  ");
+        write_aligned(
+            &mut output,
+            &deletions,
+            9,
+            (color && !file.binary).then_some("31"),
+        );
+        output.push('\n');
     }
 
-    write_summary(&mut output, files, false);
+    write_summary(&mut output, files, false, color);
     output
 }
 
@@ -234,6 +330,10 @@ pub fn format_table(files: &[FileStat]) -> String {
 /// instead of a line count. If `files` is empty, the output reports that no
 /// changes were found.
 pub fn format_stat(files: &[FileStat]) -> String {
+    format_stat_with_color(files, false)
+}
+
+fn format_stat_with_color(files: &[FileStat], color: bool) -> String {
     if files.is_empty() {
         return "No file changes found.\n".to_owned();
     }
@@ -265,29 +365,50 @@ pub fn format_stat(files: &[FileStat]) -> String {
         )
         .unwrap();
 
-        let changed = file.changed_lines();
-        if changed > 0 {
-            let bar_length = changed.min(50);
-            let mut plus_count =
-                ((bar_length as f64 * file.additions as f64 / changed as f64) + 0.5) as usize;
-            if file.additions > 0 && plus_count == 0 {
-                plus_count = 1;
-            }
-            if file.deletions > 0 && plus_count >= bar_length {
-                plus_count = bar_length - 1;
-            }
-            output.push(' ');
-            output.extend(std::iter::repeat_n('+', plus_count));
-            output.extend(std::iter::repeat_n('-', bar_length - plus_count));
-        }
+        write_stat_bar(&mut output, file, color);
         output.push('\n');
     }
 
-    write_summary(&mut output, files, true);
+    write_summary(&mut output, files, true, color);
     output
 }
 
-fn write_summary(output: &mut String, files: &[FileStat], git_grammar: bool) {
+fn write_stat_bar(output: &mut String, file: &FileStat, color: bool) {
+    let changed = file.changed_lines();
+    if changed > 0 {
+        let bar_length = changed.min(50);
+        let mut plus_count =
+            ((bar_length as f64 * file.additions as f64 / changed as f64) + 0.5) as usize;
+        if file.additions > 0 && plus_count == 0 {
+            plus_count = 1;
+        }
+        if file.deletions > 0 && plus_count >= bar_length {
+            plus_count = bar_length - 1;
+        }
+        output.push(' ');
+        write_colored(output, &"+".repeat(plus_count), color.then_some("32"));
+        write_colored(
+            output,
+            &"-".repeat(bar_length - plus_count),
+            color.then_some("31"),
+        );
+    }
+}
+
+fn write_aligned(output: &mut String, text: &str, width: usize, color: Option<&str>) {
+    output.extend(std::iter::repeat_n(' ', width.saturating_sub(text.len())));
+    write_colored(output, text, color);
+}
+
+fn write_colored(output: &mut String, text: &str, color: Option<&str>) {
+    if let Some(color) = color {
+        write!(output, "\x1b[{color}m{text}\x1b[0m").unwrap();
+    } else {
+        output.push_str(text);
+    }
+}
+
+fn write_summary(output: &mut String, files: &[FileStat], git_grammar: bool, color: bool) {
     let insertions: usize = files.iter().map(|file| file.additions).sum();
     let deletions: usize = files.iter().map(|file| file.deletions).sum();
     let file_noun = if git_grammar && files.len() == 1 {
@@ -305,17 +426,11 @@ fn write_summary(output: &mut String, files: &[FileStat], git_grammar: bool) {
     } else {
         "deletions"
     };
-    writeln!(
-        output,
-        "{} {} changed, {} {}(+), {} {}(-)",
-        files.len(),
-        file_noun,
-        insertions,
-        insertion_noun,
-        deletions,
-        deletion_noun
-    )
-    .unwrap();
+    write!(output, "{} {} changed, ", files.len(), file_noun).unwrap();
+    write_colored(output, &insertions.to_string(), color.then_some("32"));
+    write!(output, " {}(+), ", insertion_noun).unwrap();
+    write_colored(output, &deletions.to_string(), color.then_some("31"));
+    writeln!(output, " {}(-)", deletion_noun).unwrap();
 }
 
 fn hunk_counts(line: &str) -> Option<(usize, usize)> {
