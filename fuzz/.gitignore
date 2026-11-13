@@ -1,0 +1,4 @@
+/target
+/artifacts
+/coverage
+src/diffstat/fuzz/corpus/parse_diff/
