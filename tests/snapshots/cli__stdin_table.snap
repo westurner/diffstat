@@ -1,0 +1,7 @@
+---
+source: src/diffstat/tests/cli.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+File     Insertions  Deletions
+new.txt           1          0
+1 files changed, 1 insertions(+), 0 deletions(-)

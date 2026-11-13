@@ -1,0 +1,11 @@
+---
+source: src/diffstat/src/lib.rs
+expression: "format(&files, Format::Stat)"
+---
+tiny-add   | 1000 +-------------------------------------------------
+mostly-add |  101 +++++++++++++++++++++++++++++++++++++++++++++++++-
+all-add    |   60 ++++++++++++++++++++++++++++++++++++++++++++++++++
+all-delete |   60 --------------------------------------------------
+unchanged  |    0
+image.png  |  Bin
+6 files changed, 161 insertions(+), 1060 deletions(-)

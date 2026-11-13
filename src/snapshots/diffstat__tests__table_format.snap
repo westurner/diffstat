@@ -1,0 +1,8 @@
+---
+source: src/diffstat/src/lib.rs
+expression: "format(&files, Format::Table)"
+---
+File       Insertions  Deletions
+readme.md           2          1
+image.png      binary     binary
+2 files changed, 2 insertions(+), 1 deletions(-)

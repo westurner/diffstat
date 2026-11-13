@@ -8,3 +8,7 @@ description = "Per-file statistics for unified diffs"
 
 [dependencies]
 clap = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+rstest = { workspace = true }

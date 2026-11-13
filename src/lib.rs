@@ -57,10 +57,7 @@ pub fn parse(input: &str) -> Vec<FileStat> {
 
     for line in input.lines() {
         if in_hunk {
-            let Some(file_index) = current else {
-                in_hunk = false;
-                continue;
-            };
+            let file_index = current.expect("an active hunk always has a current file");
             let Some(marker) = line.chars().next() else {
                 in_hunk = false;
                 continue;
@@ -108,31 +105,31 @@ pub fn parse(input: &str) -> Vec<FileStat> {
             continue;
         }
 
-        if let (Some(path), Some(old_path_value)) = (line.strip_prefix("+++ "), old_path.take()) {
-            let new_path = header_path(path);
-            let filename = if new_path == "/dev/null" {
-                old_path_value
-            } else {
-                new_path
-            };
-            if git_header_pending {
-                if let Some(index) = current {
+        if let Some(path) = line.strip_prefix("+++ ") {
+            if let Some(old_path_value) = old_path.take() {
+                let new_path = header_path(path);
+                let filename = if new_path == "/dev/null" {
+                    old_path_value
+                } else {
+                    new_path
+                };
+                if git_header_pending {
+                    let index = current.expect("a pending Git header has a current file");
                     files[index].path = strip_git_prefix(&filename);
+                } else {
+                    files.push(FileStat::new(filename));
+                    current = Some(files.len() - 1);
                 }
-            } else {
-                files.push(FileStat::new(filename));
-                current = Some(files.len() - 1);
+                git_header_pending = false;
             }
-            git_header_pending = false;
             continue;
         }
 
         if let Some((_, new_path)) = binary_paths(line) {
             let filename = strip_git_prefix(new_path);
             if git_header_pending {
-                if let Some(index) = current {
-                    files[index].binary = true;
-                }
+                let index = current.expect("a pending Git header has a current file");
+                files[index].binary = true;
             } else if let Some(index) = current.filter(|index| {
                 files[*index].path == filename && files[*index].changed_lines() == 0
             }) {
@@ -392,7 +389,17 @@ fn split_quoted_tokens(input: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileStat, Format, format, format_stat, parse};
+    use super::{FileStat, Format, format, format_stat, format_table, parse, split_quoted_tokens};
+    use rstest::rstest;
+
+    fn file_stat(path: &str, additions: usize, deletions: usize, binary: bool) -> FileStat {
+        FileStat {
+            path: path.to_owned(),
+            additions,
+            deletions,
+            binary,
+        }
+    }
 
     #[test]
     fn parses_hunks_and_header_like_content() {
@@ -427,5 +434,114 @@ mod tests {
             "b/file.txt | 3 ++-\n1 file changed, 2 insertions(+), 1 deletion(-)\n"
         );
         assert_eq!(format(&files, Format::Stat), format_stat(&files));
+    }
+
+    #[rstest]
+    #[case::deleted_file(
+        "--- a/deleted.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n",
+        vec![file_stat("a/deleted.txt", 0, 1, false)]
+    )]
+    #[case::new_git_file(
+        "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+created\n",
+        vec![file_stat("new.txt", 1, 0, false)]
+    )]
+    #[case::git_binary_file(
+        "diff --git a/image.bin b/image.bin\nBinary files a/image.bin and b/image.bin differ\n",
+        vec![file_stat("image.bin", 0, 0, true)]
+    )]
+    #[case::standalone_binary_file(
+        "--- image.bin\n+++ image.bin\nBinary files a/image.bin and b/image.bin differ\n",
+        vec![file_stat("image.bin", 0, 0, true)]
+    )]
+    #[case::binary_path_does_not_match_current_file(
+        "--- text.txt\n+++ text.txt\nBinary files a/image.bin and b/image.bin differ\n",
+        vec![file_stat("text.txt", 0, 0, false), file_stat("image.bin", 0, 0, true)]
+    )]
+    #[case::changed_file_followed_by_binary_marker(
+        "--- image.bin\n+++ image.bin\n@@ -1 +1 @@\n-old\n+new\nBinary files a/image.bin and b/image.bin differ\n",
+        vec![file_stat("image.bin", 1, 1, false), file_stat("image.bin", 0, 0, true)]
+    )]
+    #[case::hunk_after_old_path_only(
+        "--- orphan.txt\n@@ -0,0 +1 @@\n+added\n",
+        vec![file_stat("orphan.txt", 1, 0, false)]
+    )]
+    #[case::new_header_without_old_path("+++ orphan.txt\n", vec![])]
+    #[case::orphan_hunk("@@ -1 +1 @@\n+ignored\n", vec![])]
+    #[case::binary_patch_without_file("GIT binary patch\n", vec![])]
+    #[case::malformed_git_header(
+        "diff --git only-one-token\n@@ -0,0 +1 @@\n+ignored\n",
+        vec![]
+    )]
+    #[case::quoted_escaped_paths(
+        concat!(
+            "diff --git \"a/old\\ name.txt\" \"b/new\\ name.txt\"\n",
+            "--- \"a/old\\ name.txt\"\n",
+            "+++ \"b/new\\ name.txt\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+line\n",
+        ),
+        vec![file_stat("new name.txt", 1, 0, false)]
+    )]
+    #[case::context_and_no_newline_marker(
+        "--- file.txt\n+++ file.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n\\ No newline at end of file\n context\n",
+        vec![file_stat("file.txt", 1, 1, false)]
+    )]
+    #[case::empty_hunk_line(
+        "--- file.txt\n+++ file.txt\n@@ -1 +1 @@\n\n+ignored\n",
+        vec![file_stat("file.txt", 0, 0, false)]
+    )]
+    fn parses_diff_edge_cases(#[case] input: &str, #[case] expected: Vec<FileStat>) {
+        assert_eq!(parse(input), expected);
+    }
+
+    #[rstest]
+    #[case::empty("", vec![])]
+    #[case::unquoted("alpha beta", vec!["alpha", "beta"])]
+    #[case::quoted_space("\"alpha beta\" gamma", vec!["alpha beta", "gamma"])]
+    #[case::escaped_space("\"alpha\\ beta\" gamma", vec!["alpha beta", "gamma"])]
+    #[case::unquoted_backslash("alpha\\ beta", vec!["alpha\\", "beta"])]
+    #[case::empty_quoted_token("\"\" gamma", vec!["gamma"])]
+    #[case::trailing_escape("\"alpha\\", vec!["alpha\\"])]
+    fn splits_quoted_tokens(#[case] input: &str, #[case] expected: Vec<&str>) {
+        assert_eq!(split_quoted_tokens(input), expected);
+    }
+
+    #[test]
+    fn snapshots_empty_formats() {
+        let output = format!(
+            "table:\n{}stat:\n{}",
+            format(&[], Format::Table),
+            format(&[], Format::Stat)
+        );
+        insta::assert_snapshot!("empty_formats", output);
+    }
+
+    #[test]
+    fn snapshots_table_format() {
+        let files = vec![
+            file_stat("readme.md", 2, 1, false),
+            file_stat("image.png", 0, 0, true),
+        ];
+        insta::assert_snapshot!("table_format", format(&files, Format::Table));
+        assert_eq!(format_table(&files), format(&files, Format::Table));
+    }
+
+    #[test]
+    fn snapshots_stat_bar_edges() {
+        let files = vec![
+            file_stat("tiny-add", 1, 999, false),
+            file_stat("mostly-add", 100, 1, false),
+            file_stat("all-add", 60, 0, false),
+            file_stat("all-delete", 0, 60, false),
+            file_stat("unchanged", 0, 0, false),
+            file_stat("image.png", 0, 0, true),
+        ];
+        insta::assert_snapshot!("stat_bar_edges", format(&files, Format::Stat));
+    }
+
+    #[test]
+    fn snapshots_singular_stat_summary() {
+        let files = vec![file_stat("single.txt", 1, 1, false)];
+        insta::assert_snapshot!("singular_stat_summary", format(&files, Format::Stat));
     }
 }

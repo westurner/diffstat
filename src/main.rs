@@ -1,5 +1,3 @@
-//! Command-line interface for rendering statistics from a unified diff.
-
 use std::io::{self, Read};
 use std::path::PathBuf;
 
@@ -8,7 +6,6 @@ use diffstat::{Format, format, parse};
 
 #[derive(Debug, Parser)]
 #[command(about = "Print per-file change counts from a unified diff")]
-/// Command-line options for selecting the patch and output layout.
 struct Args {
     /// Unified diff file to read, or - for stdin.
     #[arg(short = 'f', long = "file", value_name = "PATCH")]
@@ -19,7 +16,6 @@ struct Args {
     stat: bool,
 }
 
-/// Parse command-line arguments and run the diffstat command.
 fn main() {
     if let Err(error) = run() {
         eprintln!("diffstat: {error}");
@@ -27,10 +23,6 @@ fn main() {
     }
 }
 
-/// Read the requested patch, format its statistics, and print the result.
-///
-/// A file argument of `-` reads the patch from standard input; other values
-/// are treated as paths to UTF-8 patch files.
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let mut patch = String::new();

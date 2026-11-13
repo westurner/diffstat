@@ -1,0 +1,5 @@
+---
+source: src/diffstat/tests/cli.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+No file changes found.
