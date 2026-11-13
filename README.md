@@ -7,6 +7,10 @@
 ```sh
 cargo run -p diffstat -- --file changes.diff
 cargo run -p diffstat -- --file changes.diff --stat
+cargo run -p diffstat -- --file changes.diff --show-line-ranges
+cargo run -p diffstat -- --file changes.diff --format json
+cargo run -p diffstat -- --file changes.diff --format jsonlines --output changes.jsonl
+cargo run -p diffstat -- --file changes.diff --format yaml --output changes.yaml
 cat changes.diff | cargo run -p diffstat -- --file -
 ```
 
@@ -23,6 +27,11 @@ Options:
   -f, --file <PATCH>         Unified diff file to read, or - for stdin
       --stat                 Print Git-style diffstat bars instead of the count table
       --stderr               Print file names to standard output and change counts to standard error [alias: --print-counts-to-stderr]
+      --show-line-ranges     Append grouped old/new line ranges to text output
+      --include-tsv-header   Include the a/b/t/s/e[/d] TSV header with line ranges
+      --show-actual-diffs    Include changed diff lines in each line-range record
+      --format <FORMAT>      Output encoding: text, json, jsonlines, or yaml [default: text] [possible values: text, json, jsonlines, yaml]
+  -o, --output <FILE>        Write output to FILE instead of standard output
   -x, --exclude <PATTERN>    Exclude files whose path or basename matches PATTERN
   -X, --exclude-from <FILE>  Exclude files matching any pattern listed in FILE
   -i, --include <PATTERN>    Include only files whose path or basename matches PATTERN
@@ -30,6 +39,10 @@ Options:
       --color[=<WHEN>]       Colorize additions and deletions [default: auto] [possible values: always, never, auto]
   -h, --help                 Print help
 ```
+
+`--show-line-ranges` appends a serde-generated TSV table with `a`, `b`, `t`, `s`, and `e` columns (`d` is added with `--show-actual-diffs`). By default the TSV header is omitted; `--include-tsv-header` adds it. Each row represents an inclusive, one-based range in diff order: `a` and `b` are the old and new filenames, with `/dev/null` for an absent side; `t` is `-` for deletions and `+` for additions; and `d` contains the actual changed diff lines when requested. Adjacent ranges of the same type and filenames are merged. JSON/YAML file records retain their file-level `path` and include the same `ranges` data.
+
+`--format json` writes a JSON array, `--format jsonlines` writes one JSON file record per line, and `--format yaml` writes a YAML sequence. Use `-o FILE` to write any format to a file instead of standard output. `--stderr` is available only for text output and keeps paths on stdout while sending counts and summaries to stderr.
 
 Patterns use glob syntax and are matched against either the full parsed path or its basename. If any include patterns are supplied, a file must match at least one of them. Exclude patterns take precedence over includes.
 

@@ -8,7 +8,11 @@ description = "Per-file statistics for unified diffs"
 
 [dependencies]
 clap = { workspace = true }
+csv = "1.3"
 globset = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
 
 [dev-dependencies]
 insta = { workspace = true }

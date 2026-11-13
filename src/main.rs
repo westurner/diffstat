@@ -2,7 +2,10 @@ use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use diffstat::{Format, format_split_with_color, format_with_color, parse};
+use diffstat::{
+    FileStat, Format, format_grouped_line_ranges_with_options, format_split_with_color,
+    format_with_color, parse_with_actual_diffs,
+};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 #[derive(Debug, Parser)]
@@ -19,6 +22,26 @@ struct Args {
     /// Print file names to standard output and change counts to standard error.
     #[arg(long, visible_alias = "print-counts-to-stderr")]
     stderr: bool,
+
+    /// Append grouped old/new line ranges to text output.
+    #[arg(long)]
+    show_line_ranges: bool,
+
+    /// Include the a/b/t/s/e[/d] TSV header with line ranges.
+    #[arg(long)]
+    include_tsv_header: bool,
+
+    /// Include changed diff lines in each line-range record.
+    #[arg(long)]
+    show_actual_diffs: bool,
+
+    /// Output encoding: text, json, jsonlines, or yaml.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Write output to FILE instead of standard output.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
 
     /// Exclude files whose path or basename matches PATTERN.
     #[arg(short = 'x', long, value_name = "PATTERN", action = clap::ArgAction::Append)]
@@ -55,6 +78,16 @@ enum ColorChoice {
     Never,
     #[default]
     Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+    #[value(name = "jsonlines")]
+    JsonLines,
+    Yaml,
 }
 
 struct FileFilter {
@@ -127,6 +160,12 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if args.stderr && args.output.is_some() {
+        return Err("--stderr cannot be combined with --output".into());
+    }
+    if args.stderr && args.format != OutputFormat::Text {
+        return Err("--stderr can only be used with --format text".into());
+    }
     let file_filter = FileFilter::new(&args)?;
     let mut patch = String::new();
     if args.file == "-" {
@@ -140,9 +179,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Format::Table
     };
-    let mut files = parse(&patch);
+    let mut files = parse_with_actual_diffs(&patch, args.show_actual_diffs);
     files.retain(|file| file_filter.includes(&file.path));
-    let output_is_terminal = if args.stderr {
+    let output_is_terminal = if args.output.is_some() {
+        false
+    } else if args.stderr {
         io::stderr().is_terminal()
     } else {
         io::stdout().is_terminal()
@@ -153,12 +194,61 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var_os("FORCE_COLOR").is_some_and(|value| !value.is_empty() && value != "0"),
         std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
     );
-    if args.stderr {
-        let (paths, counts) = format_split_with_color(&files, output_format, color);
+    if args.format == OutputFormat::Text && args.stderr {
+        let (paths, mut counts) = format_split_with_color(&files, output_format, color);
+        if args.show_line_ranges {
+            counts.push_str(&format_grouped_line_ranges_with_options(
+                &files,
+                args.include_tsv_header,
+                args.show_actual_diffs,
+            ));
+        }
         print!("{paths}");
         eprint!("{counts}");
+        return Ok(());
+    }
+
+    let output = match args.format {
+        OutputFormat::Text => {
+            let mut output = format_with_color(&files, output_format, color);
+            if args.show_line_ranges {
+                output.push_str(&format_grouped_line_ranges_with_options(
+                    &files,
+                    args.include_tsv_header,
+                    args.show_actual_diffs,
+                ));
+            }
+            output
+        }
+        OutputFormat::Json => {
+            let mut output = serde_json::to_string_pretty(&files)?;
+            output.push('\n');
+            output
+        }
+        OutputFormat::JsonLines => serialize_json_lines(&files)?,
+        OutputFormat::Yaml => serde_yaml::to_string(&files)?,
+    };
+    write_output(&output, args.output.as_deref())?;
+    Ok(())
+}
+
+fn serialize_json_lines(files: &[FileStat]) -> Result<String, serde_json::Error> {
+    let mut output = String::new();
+    for file in files {
+        output.push_str(&serde_json::to_string(file)?);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn write_output(
+    output: &str,
+    path: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = path {
+        std::fs::write(path, output)?;
     } else {
-        print!("{}", format_with_color(&files, output_format, color));
+        print!("{output}");
     }
     Ok(())
 }

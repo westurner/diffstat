@@ -7,6 +7,19 @@ const PATCH: &str = "--- old.txt\n+++ new.txt\n@@ -0,0 +1 @@\n+line\n";
 const COLOR_PATCH: &str = "--- old.txt\n+++ new.txt\n@@ -1 +1 @@\n-old\n+new\n";
 const BINARY_PATCH: &str =
     "diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n";
+const RANGE_PATCH: &str = concat!(
+    "diff --git a/src/lib.rs b/src/lib.rs\n",
+    "--- a/src/lib.rs\n+++ b/src/lib.rs\n",
+    "@@ -1,2 +1,2 @@\n-old\n+new\n context\n",
+    "@@ -3 +3 @@\n-old2\n+new2\n",
+    "@@ -8,2 +8,0 @@\n-removed1\n-removed2\n",
+    "@@ -0,0 +12,2 @@\n+added1\n+added2\n",
+);
+const RENAME_PATCH: &str = concat!(
+    "diff --git a/old/name.txt b/new/name.txt\n",
+    "--- a/old/name.txt\n+++ b/new/name.txt\n",
+    "@@ -3 +8 @@\n-old line\n+new line\n",
+);
 const MULTI_FILE_PATCH: &str = concat!(
     "diff --git a/docs/guide.md b/docs/guide.md\n",
     "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -0,0 +1 @@\n+guide\n",
@@ -142,6 +155,172 @@ fn split_output_keeps_binary_table_counts_plain() {
     let binary_row = counts.lines().nth(1).expect("binary table count row");
     assert!(binary_row.contains("binary"));
     assert!(!binary_row.contains("\x1b["));
+}
+
+#[test]
+fn show_line_ranges_appends_grouped_ranges() {
+    let output = run_cli(&["--file", "-", "--show-line-ranges"], RANGE_PATCH);
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.ends_with(
+        "src/lib.rs\tsrc/lib.rs\t-\t1\t3\nsrc/lib.rs\tsrc/lib.rs\t+\t1\t3\nsrc/lib.rs\tsrc/lib.rs\t-\t8\t9\nsrc/lib.rs\tsrc/lib.rs\t+\t12\t13\n"
+    ));
+}
+
+#[test]
+fn show_line_ranges_includes_old_and_new_filenames() {
+    let output = run_cli(&["--file", "-", "--show-line-ranges"], RENAME_PATCH);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).ends_with(
+            "old/name.txt\tnew/name.txt\t-\t3\t3\nold/name.txt\tnew/name.txt\t+\t8\t8\n"
+        )
+    );
+}
+
+#[test]
+fn show_line_ranges_in_split_output() {
+    let output = run_cli(
+        &["--file", "-", "--stderr", "--show-line-ranges"],
+        RANGE_PATCH,
+    );
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("src/lib.rs\n"));
+    assert!(String::from_utf8_lossy(&output.stderr).ends_with(
+        "src/lib.rs\tsrc/lib.rs\t-\t1\t3\nsrc/lib.rs\tsrc/lib.rs\t+\t1\t3\nsrc/lib.rs\tsrc/lib.rs\t-\t8\t9\nsrc/lib.rs\tsrc/lib.rs\t+\t12\t13\n"
+    ));
+}
+
+#[test]
+fn includes_tsv_header_when_requested() {
+    let output = run_cli(
+        &["--file", "-", "--show-line-ranges", "--include-tsv-header"],
+        RANGE_PATCH,
+    );
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.ends_with(
+        "a\tb\tt\ts\te\nsrc/lib.rs\tsrc/lib.rs\t-\t1\t3\nsrc/lib.rs\tsrc/lib.rs\t+\t1\t3\nsrc/lib.rs\tsrc/lib.rs\t-\t8\t9\nsrc/lib.rs\tsrc/lib.rs\t+\t12\t13\n"
+    ));
+}
+
+#[test]
+fn show_actual_diffs_adds_quoted_d_field() {
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--show-line-ranges",
+            "--show-actual-diffs",
+            "--include-tsv-header",
+        ],
+        RANGE_PATCH,
+    );
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    let tsv = report.split_once("a\tb\tt\ts\te\td\n").unwrap().1;
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .from_reader(tsv.as_bytes());
+    let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].get(0), Some("src/lib.rs"));
+    assert_eq!(records[0].get(1), Some("src/lib.rs"));
+    assert_eq!(records[0].get(5), Some("-old\n-old2"));
+    assert_eq!(records[1].get(5), Some("+new\n+new2"));
+    assert_eq!(records[2].get(5), Some("-removed1\n-removed2"));
+    assert_eq!(records[3].get(5), Some("+added1\n+added2"));
+}
+
+#[test]
+fn serializes_grouped_ranges_as_json() {
+    let output = run_cli(&["--file", "-", "--format", "json"], RANGE_PATCH);
+    assert!(output.status.success());
+    let files: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(files[0]["path"], "src/lib.rs");
+    assert_eq!(files[0]["ranges"][0]["t"], "-");
+    assert_eq!(files[0]["ranges"][0]["s"], 1);
+    assert_eq!(files[0]["ranges"][0]["e"], 3);
+    assert_eq!(files[0]["ranges"][3]["t"], "+");
+    assert_eq!(files[0]["ranges"][3]["s"], 12);
+}
+
+#[test]
+fn serializes_one_file_per_jsonlines_record() {
+    let output = run_cli(&["--file", "-", "--format", "jsonlines"], MULTI_FILE_PATCH);
+    assert!(output.status.success());
+    let records = String::from_utf8(output.stdout).unwrap();
+    let values = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0]["path"], "docs/guide.md");
+}
+
+#[test]
+fn serializes_grouped_ranges_as_yaml() {
+    let output = run_cli(&["--file", "-", "--format", "yaml"], RANGE_PATCH);
+    assert!(output.status.success());
+    let files: serde_yaml::Value = serde_yaml::from_slice(&output.stdout).unwrap();
+    assert_eq!(files[0]["path"], "src/lib.rs");
+    assert_eq!(files[0]["ranges"][3]["t"], "+");
+    assert_eq!(files[0]["ranges"][3]["e"], 13);
+}
+
+#[test]
+fn writes_serialized_output_to_file_only() {
+    let output_path =
+        std::env::temp_dir().join(format!("diffstat-output-{}.json", std::process::id()));
+    let output = run_cli(
+        &["--file", "-", "--format", "json", "--output"],
+        RANGE_PATCH,
+    );
+    assert!(!output.status.success());
+
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--format",
+            "json",
+            "--output",
+            output_path.to_str().unwrap(),
+        ],
+        RANGE_PATCH,
+    );
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output_path).unwrap()).unwrap();
+    assert_eq!(saved[0]["path"], "src/lib.rs");
+    std::fs::remove_file(output_path).unwrap();
+}
+
+#[test]
+fn rejects_split_output_with_serialized_formats() {
+    let output = run_cli(&["--file", "-", "--format", "json", "--stderr"], PATCH);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--stderr can only be used"));
+}
+
+#[test]
+fn rejects_split_output_with_file_destination() {
+    let output_path =
+        std::env::temp_dir().join(format!("diffstat-split-output-{}.txt", std::process::id()));
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--stderr",
+            "--output",
+            output_path.to_str().unwrap(),
+        ],
+        PATCH,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--stderr cannot be combined"));
 }
 
 #[rstest]

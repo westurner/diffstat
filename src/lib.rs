@@ -6,8 +6,28 @@
 
 use std::fmt::Write as _;
 
+use serde::Serialize;
+
+/// A grouped line range from the old or new version of a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LineRange {
+    /// `'-'` for deleted lines or `'+'` for added lines. (type)
+    pub t: char,
+    /// Old filename for the hunk.
+    pub a: String,
+    /// New filename for the hunk.
+    pub b: String,
+    /// First changed line, using one-based line numbering. (start)
+    pub s: usize,
+    /// Last changed line, inclusive. (end)
+    pub e: usize,
+    /// Actual changed diff lines, populated when requested. (diff)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+}
+
 /// Change counts and binary-file status for one file in a diff.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FileStat {
     /// Path of the changed file, with Git's `a/` or `b/` prefix removed.
     pub path: String,
@@ -17,6 +37,8 @@ pub struct FileStat {
     pub deletions: usize,
     /// Whether the diff marks this file as binary.
     pub binary: bool,
+    /// Grouped old and new line ranges, tagged with `'-'` or `'+'`.
+    pub ranges: Vec<LineRange>,
 }
 
 impl FileStat {
@@ -47,13 +69,22 @@ pub enum Format {
 /// Added and deleted lines are counted only within diff hunks. Git binary-file
 /// markers set [`FileStat::binary`] instead of contributing line counts.
 pub fn parse(input: &str) -> Vec<FileStat> {
+    parse_with_actual_diffs(input, false)
+}
+
+/// Parse unified diff text and optionally retain changed lines for each range.
+pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<FileStat> {
     let mut files: Vec<FileStat> = Vec::new();
     let mut current: Option<usize> = None;
+    let mut current_a: Option<String> = None;
+    let mut current_b: Option<String> = None;
     let mut old_path: Option<String> = None;
     let mut git_header_pending = false;
     let mut in_hunk = false;
     let mut old_remaining = 0usize;
     let mut new_remaining = 0usize;
+    let mut current_old_range = None;
+    let mut current_new_range = None;
 
     for line in input.lines() {
         if in_hunk {
@@ -65,10 +96,16 @@ pub fn parse(input: &str) -> Vec<FileStat> {
             match marker {
                 '+' => {
                     files[file_index].additions += 1;
+                    if let Some(range_index) = current_new_range {
+                        append_actual_diff_line(&mut files[file_index].ranges[range_index], line);
+                    }
                     new_remaining = new_remaining.saturating_sub(1);
                 }
                 '-' => {
                     files[file_index].deletions += 1;
+                    if let Some(range_index) = current_old_range {
+                        append_actual_diff_line(&mut files[file_index].ranges[range_index], line);
+                    }
                     old_remaining = old_remaining.saturating_sub(1);
                 }
                 ' ' => {
@@ -88,6 +125,8 @@ pub fn parse(input: &str) -> Vec<FileStat> {
 
         if let Some(paths) = line.strip_prefix("diff --git ") {
             let tokens = split_quoted_tokens(paths);
+            current_a = tokens.first().map(|path| strip_git_prefix(path));
+            current_b = tokens.get(1).map(|path| strip_git_prefix(path));
             current = tokens.get(1).map(|path| {
                 let path = strip_git_prefix(path);
                 files.push(FileStat::new(path));
@@ -100,7 +139,9 @@ pub fn parse(input: &str) -> Vec<FileStat> {
         }
 
         if let Some(path) = line.strip_prefix("--- ") {
-            old_path = Some(header_path(path));
+            let path = header_path(path);
+            current_a = Some(strip_git_prefix(&path));
+            old_path = Some(path);
             in_hunk = false;
             continue;
         }
@@ -108,6 +149,7 @@ pub fn parse(input: &str) -> Vec<FileStat> {
         if let Some(path) = line.strip_prefix("+++ ") {
             if let Some(old_path_value) = old_path.take() {
                 let new_path = header_path(path);
+                current_b = Some(strip_git_prefix(&new_path));
                 let filename = if new_path == "/dev/null" {
                     old_path_value
                 } else {
@@ -156,16 +198,30 @@ pub fn parse(input: &str) -> Vec<FileStat> {
             continue;
         }
 
-        if let Some((old_count, new_count)) = hunk_counts(line) {
+        if let Some((old_range, new_range)) = hunk_ranges(line) {
             if current.is_none() {
                 if let Some(path) = old_path.take() {
                     files.push(FileStat::new(path));
                     current = Some(files.len() - 1);
                 }
             }
-            if current.is_some() {
-                old_remaining = old_count;
-                new_remaining = new_count;
+            current_old_range = None;
+            current_new_range = None;
+            if let Some(index) = current {
+                let old_name = current_a.as_deref().unwrap_or_default();
+                let new_name = current_b.as_deref().unwrap_or_default();
+                if let Some(range) =
+                    old_range.line_range('-', show_actual_diffs, old_name, new_name)
+                {
+                    current_old_range = Some(push_grouped_range(&mut files[index].ranges, range));
+                }
+                if let Some(range) =
+                    new_range.line_range('+', show_actual_diffs, old_name, new_name)
+                {
+                    current_new_range = Some(push_grouped_range(&mut files[index].ranges, range));
+                }
+                old_remaining = old_range.count;
+                new_remaining = new_range.count;
                 in_hunk = old_remaining > 0 || new_remaining > 0;
             }
         }
@@ -187,6 +243,63 @@ pub fn format_with_color(files: &[FileStat], output_format: Format, color: bool)
         Format::Table => format_table_with_color(files, color),
         Format::Stat => format_stat_with_color(files, color),
     }
+}
+
+/// Render grouped old- and new-file line ranges, one line per changed file.
+///
+/// Each range uses inclusive, one-based `start..end` notation. Adjacent hunks
+/// are merged by [`parse`], and zero-length sides are omitted.
+pub fn format_grouped_line_ranges(files: &[FileStat]) -> String {
+    format_grouped_line_ranges_with_options(files, false, false)
+}
+
+/// Render grouped ranges as TSV, optionally adding a header and actual diff lines.
+pub fn format_grouped_line_ranges_with_options(
+    files: &[FileStat],
+    include_header: bool,
+    include_actual_diffs: bool,
+) -> String {
+    if !include_header && !files.iter().any(|file| !file.ranges.is_empty()) {
+        return String::new();
+    }
+
+    #[derive(Serialize)]
+    struct TsvRange<'a> {
+        a: &'a str,
+        b: &'a str,
+        t: char,
+        s: usize,
+        e: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        d: Option<&'a str>,
+    }
+
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .from_writer(Vec::new());
+    if include_header {
+        if include_actual_diffs {
+            writer.write_record(["a", "b", "t", "s", "e", "d"]).unwrap();
+        } else {
+            writer.write_record(["a", "b", "t", "s", "e"]).unwrap();
+        }
+    }
+    for file in files {
+        for range in &file.ranges {
+            writer
+                .serialize(TsvRange {
+                    a: &range.a,
+                    b: &range.b,
+                    t: range.t,
+                    s: range.s,
+                    e: range.e,
+                    d: include_actual_diffs.then(|| range.d.as_deref().unwrap_or_default()),
+                })
+                .unwrap();
+        }
+    }
+    String::from_utf8(writer.into_inner().unwrap()).unwrap()
 }
 
 /// Render file paths separately from their change counts.
@@ -433,20 +546,72 @@ fn write_summary(output: &mut String, files: &[FileStat], git_grammar: bool, col
     writeln!(output, " {}(-)", deletion_noun).unwrap();
 }
 
-fn hunk_counts(line: &str) -> Option<(usize, usize)> {
+#[derive(Clone, Copy)]
+struct HunkRange {
+    start: usize,
+    count: usize,
+}
+
+impl HunkRange {
+    fn line_range(self, t: char, show_actual_diffs: bool, a: &str, b: &str) -> Option<LineRange> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(LineRange {
+                t,
+                a: a.to_owned(),
+                b: b.to_owned(),
+                s: self.start,
+                e: self.start.saturating_add(self.count - 1),
+                d: show_actual_diffs.then(String::new),
+            })
+        }
+    }
+}
+
+fn push_grouped_range(ranges: &mut Vec<LineRange>, range: LineRange) -> usize {
+    if let Some(index) = ranges.iter().rposition(|previous| {
+        previous.t == range.t && previous.a == range.a && previous.b == range.b
+    }) {
+        if range.s <= ranges[index].e.saturating_add(1) {
+            ranges[index].e = ranges[index].e.max(range.e);
+            return index;
+        }
+    }
+    let index = ranges.len();
+    ranges.push(range);
+    index
+}
+
+fn append_actual_diff_line(range: &mut LineRange, line: &str) {
+    if let Some(diff) = range.d.as_mut() {
+        if !diff.is_empty() {
+            diff.push('\n');
+        }
+        diff.push_str(line);
+    }
+}
+
+fn hunk_ranges(line: &str) -> Option<(HunkRange, HunkRange)> {
     let mut parts = line.split_whitespace();
     if parts.next()? != "@@" {
         return None;
     }
     let old_range = parts.next()?.strip_prefix('-')?;
     let new_range = parts.next()?.strip_prefix('+')?;
-    Some((range_count(old_range)?, range_count(new_range)?))
+    Some((parse_hunk_range(old_range)?, parse_hunk_range(new_range)?))
 }
 
-fn range_count(range: &str) -> Option<usize> {
-    range
-        .split_once(',')
-        .map_or(Some(1), |(_, count)| count.parse().ok())
+fn parse_hunk_range(range: &str) -> Option<HunkRange> {
+    let (start, count) = if let Some((start, count)) = range.split_once(',') {
+        (start, count.parse().ok()?)
+    } else {
+        (range, 1)
+    };
+    Some(HunkRange {
+        start: start.parse().ok()?,
+        count,
+    })
 }
 
 fn header_path(path: &str) -> String {
@@ -504,7 +669,11 @@ fn split_quoted_tokens(input: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileStat, Format, format, format_stat, format_table, parse, split_quoted_tokens};
+    use super::{
+        FileStat, Format, LineRange, format, format_grouped_line_ranges,
+        format_grouped_line_ranges_with_options, format_stat, format_table, parse,
+        parse_with_actual_diffs, push_grouped_range, split_quoted_tokens,
+    };
     use rstest::rstest;
 
     fn file_stat(path: &str, additions: usize, deletions: usize, binary: bool) -> FileStat {
@@ -513,7 +682,54 @@ mod tests {
             additions,
             deletions,
             binary,
+            ranges: Vec::new(),
         }
+    }
+
+    fn file_stat_with_ranges(
+        path: &str,
+        additions: usize,
+        deletions: usize,
+        binary: bool,
+        old_ranges: &[(usize, usize)],
+        new_ranges: &[(usize, usize)],
+    ) -> FileStat {
+        file_stat_with_named_ranges(
+            path, additions, deletions, binary, path, path, old_ranges, new_ranges,
+        )
+    }
+
+    fn file_stat_with_named_ranges(
+        path: &str,
+        additions: usize,
+        deletions: usize,
+        binary: bool,
+        a: &str,
+        b: &str,
+        old_ranges: &[(usize, usize)],
+        new_ranges: &[(usize, usize)],
+    ) -> FileStat {
+        let mut file = file_stat(path, additions, deletions, binary);
+        file.ranges = old_ranges
+            .iter()
+            .map(|&(s, e)| LineRange {
+                a: a.to_owned(),
+                b: b.to_owned(),
+                t: '-',
+                s,
+                e,
+                d: None,
+            })
+            .chain(new_ranges.iter().map(|&(s, e)| LineRange {
+                a: a.to_owned(),
+                b: b.to_owned(),
+                t: '+',
+                s,
+                e,
+                d: None,
+            }))
+            .collect();
+        file
     }
 
     #[test]
@@ -526,6 +742,24 @@ mod tests {
                 additions: 1,
                 deletions: 1,
                 binary: false,
+                ranges: vec![
+                    LineRange {
+                        t: '-',
+                        a: "old/source.txt".into(),
+                        b: "new/source.txt".into(),
+                        s: 1,
+                        e: 2,
+                        d: None,
+                    },
+                    LineRange {
+                        t: '+',
+                        a: "old/source.txt".into(),
+                        b: "new/source.txt".into(),
+                        s: 1,
+                        e: 2,
+                        d: None,
+                    },
+                ],
             }]
         );
     }
@@ -551,14 +785,199 @@ mod tests {
         assert_eq!(format(&files, Format::Stat), format_stat(&files));
     }
 
+    #[test]
+    fn parses_and_groups_line_ranges() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n-a\n+b\n",
+            "@@ -3 +3 @@\n-c\n+d\n",
+            "@@ -8,2 +8,0 @@\n-e\n-f\n",
+            "@@ -0,0 +12,2 @@\n+x\n+y\n",
+        );
+        let file = parse(patch).remove(0);
+
+        assert_eq!(file.additions, 4);
+        assert_eq!(file.deletions, 4);
+        assert_eq!(
+            file.ranges,
+            vec![
+                LineRange {
+                    t: '-',
+                    a: "src/lib.rs".into(),
+                    b: "src/lib.rs".into(),
+                    s: 1,
+                    e: 3,
+                    d: None,
+                },
+                LineRange {
+                    t: '+',
+                    a: "src/lib.rs".into(),
+                    b: "src/lib.rs".into(),
+                    s: 1,
+                    e: 3,
+                    d: None,
+                },
+                LineRange {
+                    t: '-',
+                    a: "src/lib.rs".into(),
+                    b: "src/lib.rs".into(),
+                    s: 8,
+                    e: 9,
+                    d: None,
+                },
+                LineRange {
+                    t: '+',
+                    a: "src/lib.rs".into(),
+                    b: "src/lib.rs".into(),
+                    s: 12,
+                    e: 13,
+                    d: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_merge_ranges_with_different_filenames() {
+        let mut ranges = vec![LineRange {
+            t: '-',
+            a: "old.txt".into(),
+            b: "new.txt".into(),
+            s: 1,
+            e: 1,
+            d: None,
+        }];
+
+        assert_eq!(
+            push_grouped_range(
+                &mut ranges,
+                LineRange {
+                    t: '-',
+                    a: "other.txt".into(),
+                    b: "new.txt".into(),
+                    s: 2,
+                    e: 2,
+                    d: None,
+                }
+            ),
+            1
+        );
+        assert_eq!(
+            push_grouped_range(
+                &mut ranges,
+                LineRange {
+                    t: '-',
+                    a: "other.txt".into(),
+                    b: "different.txt".into(),
+                    s: 3,
+                    e: 3,
+                    d: None,
+                }
+            ),
+            2
+        );
+        assert_eq!(ranges.len(), 3);
+    }
+
+    #[test]
+    fn captures_actual_diff_lines_per_grouped_range() {
+        let patch = concat!(
+            "--- a/file.txt\n+++ b/file.txt\n",
+            "@@ -1 +1 @@\n-old one\n+new one\n",
+            "@@ -2 +2 @@\n-old two\n+new two\n",
+        );
+        let files = parse_with_actual_diffs(patch, true);
+
+        assert_eq!(files[0].ranges[0].d.as_deref(), Some("-old one\n-old two"));
+        assert_eq!(files[0].ranges[1].d.as_deref(), Some("+new one\n+new two"));
+        assert!(parse(patch)[0].ranges.iter().all(|range| range.d.is_none()));
+    }
+
+    #[test]
+    fn formats_grouped_line_ranges() {
+        let mut files = parse(concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n-a\n+b\n",
+            "@@ -3 +3 @@\n-c\n+d\n",
+            "@@ -8,2 +8,0 @@\n-e\n-f\n",
+            "@@ -0,0 +12,2 @@\n+x\n+y\n",
+        ));
+        files.push(file_stat_with_ranges(
+            "deleted.rs",
+            0,
+            1,
+            false,
+            &[(5, 5)],
+            &[],
+        ));
+        files.push(file_stat_with_ranges(
+            "inserted.rs",
+            1,
+            0,
+            false,
+            &[],
+            &[(9, 9)],
+        ));
+        files.push(file_stat("unchanged.rs", 0, 0, false));
+
+        assert_eq!(
+            format_grouped_line_ranges(&files),
+            concat!(
+                "src/lib.rs\tsrc/lib.rs\t-\t1\t3\n",
+                "src/lib.rs\tsrc/lib.rs\t+\t1\t3\n",
+                "src/lib.rs\tsrc/lib.rs\t-\t8\t9\n",
+                "src/lib.rs\tsrc/lib.rs\t+\t12\t13\n",
+                "deleted.rs\tdeleted.rs\t-\t5\t5\n",
+                "inserted.rs\tinserted.rs\t+\t9\t9\n",
+            )
+        );
+        assert_eq!(
+            format_grouped_line_ranges_with_options(&files, true, false)
+                .lines()
+                .next(),
+            Some("a\tb\tt\ts\te")
+        );
+        assert_eq!(
+            format_grouped_line_ranges_with_options(&files, true, true)
+                .lines()
+                .next(),
+            Some("a\tb\tt\ts\te\td")
+        );
+        assert_eq!(format_grouped_line_ranges(&[]), "");
+        assert_eq!(
+            format_grouped_line_ranges(&[file_stat("unchanged.rs", 0, 0, false)]),
+            ""
+        );
+    }
+
     #[rstest]
     #[case::deleted_file(
         "--- a/deleted.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n",
-        vec![file_stat("a/deleted.txt", 0, 1, false)]
+        vec![file_stat_with_named_ranges(
+            "a/deleted.txt",
+            0,
+            1,
+            false,
+            "deleted.txt",
+            "/dev/null",
+            &[(1, 1)],
+            &[],
+        )]
     )]
     #[case::new_git_file(
         "diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+created\n",
-        vec![file_stat("new.txt", 1, 0, false)]
+        vec![file_stat_with_named_ranges(
+            "new.txt",
+            1,
+            0,
+            false,
+            "/dev/null",
+            "new.txt",
+            &[],
+            &[(1, 1)],
+        )]
     )]
     #[case::git_binary_file(
         "diff --git a/image.bin b/image.bin\nBinary files a/image.bin and b/image.bin differ\n",
@@ -574,11 +993,23 @@ mod tests {
     )]
     #[case::changed_file_followed_by_binary_marker(
         "--- image.bin\n+++ image.bin\n@@ -1 +1 @@\n-old\n+new\nBinary files a/image.bin and b/image.bin differ\n",
-        vec![file_stat("image.bin", 1, 1, false), file_stat("image.bin", 0, 0, true)]
+        vec![
+            file_stat_with_ranges("image.bin", 1, 1, false, &[(1, 1)], &[(1, 1)]),
+            file_stat("image.bin", 0, 0, true),
+        ]
     )]
     #[case::hunk_after_old_path_only(
         "--- orphan.txt\n@@ -0,0 +1 @@\n+added\n",
-        vec![file_stat("orphan.txt", 1, 0, false)]
+        vec![file_stat_with_named_ranges(
+            "orphan.txt",
+            1,
+            0,
+            false,
+            "orphan.txt",
+            "",
+            &[],
+            &[(1, 1)],
+        )]
     )]
     #[case::new_header_without_old_path("+++ orphan.txt\n", vec![])]
     #[case::orphan_hunk("@@ -1 +1 @@\n+ignored\n", vec![])]
@@ -595,15 +1026,32 @@ mod tests {
             "@@ -0,0 +1 @@\n",
             "+line\n",
         ),
-        vec![file_stat("new name.txt", 1, 0, false)]
+        vec![file_stat_with_named_ranges(
+            "new name.txt",
+            1,
+            0,
+            false,
+            "old name.txt",
+            "new name.txt",
+            &[],
+            &[(1, 1)],
+        )]
     )]
     #[case::context_and_no_newline_marker(
         "--- file.txt\n+++ file.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n\\ No newline at end of file\n context\n",
-        vec![file_stat("file.txt", 1, 1, false)]
+        vec![file_stat_with_ranges("file.txt", 1, 1, false, &[(1, 2)], &[(1, 2)])]
     )]
     #[case::empty_hunk_line(
         "--- file.txt\n+++ file.txt\n@@ -1 +1 @@\n\n+ignored\n",
-        vec![file_stat("file.txt", 0, 0, false)]
+        vec![file_stat_with_ranges("file.txt", 0, 0, false, &[(1, 1)], &[(1, 1)])]
+    )]
+    #[case::addition_marker_on_zero_length_new_side(
+        "--- file.txt\n+++ file.txt\n@@ -1 +0,0 @@\n+unexpected\n",
+        vec![file_stat_with_ranges("file.txt", 1, 0, false, &[(1, 1)], &[])]
+    )]
+    #[case::deletion_marker_on_zero_length_old_side(
+        "--- file.txt\n+++ file.txt\n@@ -0,0 +1 @@\n-unexpected\n",
+        vec![file_stat_with_ranges("file.txt", 0, 1, false, &[], &[(1, 1)])]
     )]
     fn parses_diff_edge_cases(#[case] input: &str, #[case] expected: Vec<FileStat>) {
         assert_eq!(parse(input), expected);
