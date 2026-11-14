@@ -25,11 +25,15 @@ pub struct IndexMetadata {
 pub struct FormatPatchHeader {
     /// Header field name, such as `From`, `Date`, or `Subject`.
     pub name: String,
-    /// Header field value, including any unfolded continuation lines.
+    /// Header value, with continuation lines appended using newline separators.
     pub value: String,
 }
 
 /// Email-style metadata at the start of a `git format-patch` file.
+///
+/// `message` contains the commit message before the diff separator, without
+/// trailing blank lines. The parser preserves header order and does not
+/// validate the header values.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FormatPatchMetadata {
     /// The mbox `From <commit> ...` envelope line.
@@ -114,11 +118,27 @@ pub fn parse(input: &str) -> Vec<FileStat> {
 }
 
 /// Parse unified diff text and optionally retain changed lines for each range.
+///
+/// When `show_actual_diffs` is true, each returned range's `d` field contains
+/// its added or deleted diff lines. Patch metadata remains disabled; use
+/// [`parse_with_options`] to enable Git index and GNU timestamp parsing.
 pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<FileStat> {
     parse_with_options(input, show_actual_diffs, false)
 }
 
 /// Parse unified diff text with optional changed lines and patch metadata.
+///
+/// When `show_actual_diffs` is true, changed lines are retained in each range's
+/// optional `d` field. When `parse_patch_metadata` is true, Git `index` lines
+/// and GNU unified-diff timestamps are added to each file record. Both options
+/// are disabled by [`parse`]. This function does not parse the email envelope
+/// or commit message; use [`parse_format_patch_metadata`] for those fields.
+///
+/// # Arguments
+///
+/// * `input` - Unified diff text to parse.
+/// * `show_actual_diffs` - Whether to retain changed lines in range records.
+/// * `parse_patch_metadata` - Whether to parse Git index lines and timestamps.
 pub fn parse_with_options(
     input: &str,
     show_actual_diffs: bool,
@@ -304,6 +324,11 @@ pub fn parse_with_options(
 }
 
 /// Parse the email envelope, headers, and commit message from a format-patch.
+///
+/// The first line must begin with `From `; otherwise this returns default
+/// metadata. Header fields are kept in input order, continuation lines are
+/// appended to the preceding field, and the message ends at the `---` patch
+/// separator or the first `diff --git` line. The diff itself is not parsed.
 pub fn parse_format_patch_metadata(input: &str) -> FormatPatchMetadata {
     let mut lines = input.lines().peekable();
     let envelope = if let Some(line) = lines.peek().filter(|line| line.starts_with("From ")) {
@@ -374,6 +399,17 @@ pub fn format_grouped_line_ranges(files: &[FileStat]) -> String {
 }
 
 /// Render grouped ranges as TSV, optionally adding a header and actual diff lines.
+///
+/// The columns are `a`, `b`, `t`, `s`, and `e`; `d` is included when
+/// `include_actual_diffs` is true. `include_header` controls whether the column
+/// names are emitted. Returns an empty string when there are no ranges and no
+/// header was requested.
+///
+/// # Arguments
+///
+/// * `files` - Parsed file statistics whose ranges should be rendered.
+/// * `include_header` - Whether to prepend the TSV column names.
+/// * `include_actual_diffs` - Whether to include changed lines in the `d` column.
 pub fn format_grouped_line_ranges_with_options(
     files: &[FileStat],
     include_header: bool,
@@ -424,9 +460,16 @@ pub fn format_grouped_line_ranges_with_options(
 
 /// Render file paths separately from their change counts.
 ///
-/// The returned path string is intended for standard output and the returned
-/// count string for standard error. Count formatting, summaries, and optional
-/// color match [`format_with_color`].
+/// Returns `(paths, counts)`: `paths` contains one path per line, while
+/// `counts` contains the selected table or stat layout and its summary. The
+/// caller can route these strings to separate streams. Count formatting and
+/// optional color match [`format_with_color`].
+///
+/// # Arguments
+///
+/// * `files` - File statistics to render.
+/// * `output_format` - Table counts or Git-style stat bars.
+/// * `color` - Whether to colorize text and summary counts.
 pub fn format_split_with_color(
     files: &[FileStat],
     output_format: Format,
@@ -754,6 +797,13 @@ fn parse_index_line(line: &str) -> Option<IndexMetadata> {
         None => (value, None),
     };
     let (old_oid, new_oid) = oids.split_once("..")?;
+    if old_oid.is_empty()
+        || new_oid.is_empty()
+        || !old_oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !new_oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
     Some(IndexMetadata {
         old_oid: old_oid.to_owned(),
         new_oid: new_oid.to_owned(),
@@ -944,6 +994,24 @@ mod tests {
         assert_eq!(git_file.old_timestamp, None);
         assert_eq!(git_file.new_timestamp, None);
         assert!(parse(git_patch).remove(0).index.is_none());
+
+        for index_line in [
+            "index ..",
+            "index ..bf269f4",
+            "index 83db48f..",
+            "index invalid..bf269f4",
+            "index 83db48f..invalid",
+        ] {
+            let malformed_patch = format!(
+                "diff --git a/file.txt b/file.txt\n{index_line}\n--- a/file.txt\n+++ b/file.txt\n"
+            );
+            assert!(
+                parse_with_options(&malformed_patch, false, true)[0]
+                    .index
+                    .is_none(),
+                "accepted malformed index line: {index_line}"
+            );
+        }
 
         let gnu_patch = concat!(
             "--- old/file.txt\t2026-11-13 18:00:00.000000000 -0500\n",
