@@ -11,6 +11,8 @@ cargo run -p diffstat -- --file changes.diff --show-line-ranges
 cargo run -p diffstat -- --file changes.diff --format json
 cargo run -p diffstat -- --file changes.diff --format jsonlines --output changes.jsonl
 cargo run -p diffstat -- --file changes.diff --format yaml --output changes.yaml
+cargo run -p diffstat -- --file changes.patch --parse-patch --format json
+cargo run -p diffstat -- --file changes.patch --parse-git-format-patch --format json
 cat changes.diff | cargo run -p diffstat -- --file -
 ```
 
@@ -24,23 +26,27 @@ Print per-file change counts from a unified diff
 Usage: diffstat [OPTIONS] --file <PATCH>
 
 Options:
-  -f, --file <PATCH>         Unified diff file to read, or - for stdin
-      --stat                 Print Git-style diffstat bars instead of the count table
-      --stderr               Print file names to standard output and change counts to standard error [alias: --print-counts-to-stderr]
-      --show-line-ranges     Append grouped old/new line ranges to text output
-      --include-tsv-header   Include the a/b/t/s/e[/d] TSV header with line ranges
-      --show-actual-diffs    Include changed diff lines in each line-range record
-      --format <FORMAT>      Output encoding: text, json, jsonlines, or yaml [default: text] [possible values: text, json, jsonlines, yaml]
-  -o, --output <FILE>        Write output to FILE instead of standard output
-  -x, --exclude <PATTERN>    Exclude files whose path or basename matches PATTERN
-  -X, --exclude-from <FILE>  Exclude files matching any pattern listed in FILE
-  -i, --include <PATTERN>    Include only files whose path or basename matches PATTERN
-  -I, --include-from <FILE>  Include files matching any pattern listed in FILE
-      --color[=<WHEN>]       Colorize additions and deletions [default: auto] [possible values: always, never, auto]
-  -h, --help                 Print help
+  -f, --file <PATCH>            Unified diff file to read, or - for stdin
+      --stat                    Print Git-style diffstat bars instead of the count table
+      --stderr                  Print file names to standard output and change counts to standard error [alias: --print-counts-to-stderr]
+      --show-line-ranges        Append grouped old/new line ranges to text output
+      --include-tsv-header      Include the a/b/t/s/e[/d] TSV header with line ranges
+      --show-actual-diffs       Include changed diff lines in each line-range record
+      --parse-patch             Parse Git index metadata and GNU unified-diff timestamps
+      --parse-git-format-patch  Parse and include the email metadata at the top of a git format-patch
+      --format <FORMAT>         Output encoding: text, json, jsonlines, or yaml [default: text] [possible values: text, json, jsonlines, yaml]
+  -o, --output <FILE>           Write output to FILE instead of standard output
+  -x, --exclude <PATTERN>       Exclude files whose path or basename matches PATTERN
+  -X, --exclude-from <FILE>     Exclude files matching any pattern listed in FILE
+  -i, --include <PATTERN>       Include only files whose path or basename matches PATTERN
+  -I, --include-from <FILE>     Include files matching any pattern listed in FILE
+      --color[=<WHEN>]          Colorize additions and deletions [default: auto] [possible values: always, never, auto]
+  -h, --help                    Print help
 ```
 
 `--show-line-ranges` appends a serde-generated TSV table with `a`, `b`, `t`, `s`, and `e` columns (`d` is added with `--show-actual-diffs`). By default the TSV header is omitted; `--include-tsv-header` adds it. Each row represents an inclusive, one-based range in diff order: `a` and `b` are the old and new filenames, with `/dev/null` for an absent side; `t` is `-` for deletions and `+` for additions; and `d` contains the actual changed diff lines when requested. Adjacent ranges of the same type and filenames are merged. JSON/YAML file records retain their file-level `path` and include the same `ranges` data.
+
+`--parse-patch` opts into per-file Git index metadata (`old_oid`, `new_oid`, and optional `mode`) and GNU unified-diff timestamps (`old_timestamp`, `new_timestamp`). `--parse-git-format-patch` implies `--parse-patch` and requires a format-patch `From <commit> ...` envelope. It also parses the ordered email headers and commit message. Text output places those fields before the diffstat; JSON and YAML wrap them with the file records, while JSON Lines emits a metadata record followed by file records. Neither option changes default output.
 
 `--format json` writes a JSON array, `--format jsonlines` writes one JSON file record per line, and `--format yaml` writes a YAML sequence. Use `-o FILE` to write any format to a file instead of standard output. `--stderr` is available only for text output and keeps paths on stdout while sending counts and summaries to stderr.
 

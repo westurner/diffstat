@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use diffstat::{
-    FileStat, Format, format_grouped_line_ranges_with_options, format_split_with_color,
-    format_with_color, parse_with_actual_diffs,
+    FileStat, Format, FormatPatchMetadata, format_grouped_line_ranges_with_options,
+    format_split_with_color, format_with_color, parse_format_patch_metadata, parse_with_options,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
@@ -34,6 +34,14 @@ struct Args {
     /// Include changed diff lines in each line-range record.
     #[arg(long)]
     show_actual_diffs: bool,
+
+    /// Parse Git index metadata and GNU unified-diff timestamps.
+    #[arg(long)]
+    parse_patch: bool,
+
+    /// Parse and include the email metadata at the top of a git format-patch.
+    #[arg(long)]
+    parse_git_format_patch: bool,
 
     /// Output encoding: text, json, jsonlines, or yaml.
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -173,13 +181,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         patch = std::fs::read_to_string(PathBuf::from(args.file))?;
     }
+    let parse_patch_metadata = args.parse_patch || args.parse_git_format_patch;
+    let format_patch = if args.parse_git_format_patch {
+        let metadata = parse_format_patch_metadata(&patch);
+        if metadata.envelope.is_empty() {
+            return Err("--parse-git-format-patch requires a format-patch envelope line".into());
+        }
+        Some(metadata)
+    } else {
+        None
+    };
 
     let output_format = if args.stat {
         Format::Stat
     } else {
         Format::Table
     };
-    let mut files = parse_with_actual_diffs(&patch, args.show_actual_diffs);
+    let mut files = parse_with_options(&patch, args.show_actual_diffs, parse_patch_metadata);
     files.retain(|file| file_filter.includes(&file.path));
     let output_is_terminal = if args.output.is_some() {
         false
@@ -203,14 +221,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 args.show_actual_diffs,
             ));
         }
-        print!("{paths}");
+        print!(
+            "{}{paths}",
+            format_patch_metadata_text(format_patch.as_ref())
+        );
         eprint!("{counts}");
         return Ok(());
     }
 
     let output = match args.format {
         OutputFormat::Text => {
-            let mut output = format_with_color(&files, output_format, color);
+            let mut output = format_patch_metadata_text(format_patch.as_ref());
+            output.push_str(&format_with_color(&files, output_format, color));
             if args.show_line_ranges {
                 output.push_str(&format_grouped_line_ranges_with_options(
                     &files,
@@ -221,24 +243,92 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             output
         }
         OutputFormat::Json => {
-            let mut output = serde_json::to_string_pretty(&files)?;
+            let json = if let Some(metadata) = format_patch.as_ref() {
+                serde_json::to_string_pretty(&FormatPatchReport {
+                    format_patch: metadata,
+                    files: &files,
+                })?
+            } else {
+                serde_json::to_string_pretty(&files)?
+            };
+            let mut output = json;
             output.push('\n');
             output
         }
-        OutputFormat::JsonLines => serialize_json_lines(&files)?,
-        OutputFormat::Yaml => serde_yaml::to_string(&files)?,
+        OutputFormat::JsonLines => serialize_json_lines(&files, format_patch.as_ref())?,
+        OutputFormat::Yaml => {
+            if let Some(metadata) = format_patch.as_ref() {
+                serde_yaml::to_string(&FormatPatchReport {
+                    format_patch: metadata,
+                    files: &files,
+                })?
+            } else {
+                serde_yaml::to_string(&files)?
+            }
+        }
     };
     write_output(&output, args.output.as_deref())?;
     Ok(())
 }
 
-fn serialize_json_lines(files: &[FileStat]) -> Result<String, serde_json::Error> {
+#[derive(serde::Serialize)]
+struct FormatPatchReport<'a> {
+    format_patch: &'a FormatPatchMetadata,
+    files: &'a [FileStat],
+}
+
+#[derive(serde::Serialize)]
+struct FormatPatchMetadataRecord<'a> {
+    format_patch: &'a FormatPatchMetadata,
+}
+
+#[derive(serde::Serialize)]
+struct FormatPatchFileRecord<'a> {
+    file: &'a FileStat,
+}
+
+fn serialize_json_lines(
+    files: &[FileStat],
+    format_patch: Option<&FormatPatchMetadata>,
+) -> Result<String, serde_json::Error> {
     let mut output = String::new();
+    if let Some(metadata) = format_patch {
+        output.push_str(&serde_json::to_string(&FormatPatchMetadataRecord {
+            format_patch: metadata,
+        })?);
+        output.push('\n');
+    }
     for file in files {
-        output.push_str(&serde_json::to_string(file)?);
+        if format_patch.is_some() {
+            output.push_str(&serde_json::to_string(&FormatPatchFileRecord { file })?);
+        } else {
+            output.push_str(&serde_json::to_string(file)?);
+        }
         output.push('\n');
     }
     Ok(output)
+}
+
+fn format_patch_metadata_text(metadata: Option<&FormatPatchMetadata>) -> String {
+    let Some(metadata) = metadata else {
+        return String::new();
+    };
+    let mut output = String::new();
+    output.push_str(&metadata.envelope);
+    output.push('\n');
+    for header in &metadata.headers {
+        output.push_str(&header.name);
+        output.push_str(": ");
+        output.push_str(&header.value);
+        output.push('\n');
+    }
+    if !metadata.message.is_empty() {
+        output.push('\n');
+        output.push_str(&metadata.message);
+        output.push('\n');
+    }
+    output.push('\n');
+    output
 }
 
 fn write_output(

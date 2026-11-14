@@ -8,6 +8,38 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+/// Blob identifiers and optional mode from a Git `index` header.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IndexMetadata {
+    /// Old blob identifier.
+    pub old_oid: String,
+    /// New blob identifier.
+    pub new_oid: String,
+    /// Git file mode, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// A header field from a Git format-patch email envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FormatPatchHeader {
+    /// Header field name, such as `From`, `Date`, or `Subject`.
+    pub name: String,
+    /// Header field value, including any unfolded continuation lines.
+    pub value: String,
+}
+
+/// Email-style metadata at the start of a `git format-patch` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FormatPatchMetadata {
+    /// The mbox `From <commit> ...` envelope line.
+    pub envelope: String,
+    /// Ordered RFC-style header fields.
+    pub headers: Vec<FormatPatchHeader>,
+    /// Commit message body before the patch separator.
+    pub message: String,
+}
+
 /// A grouped line range from the old or new version of a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LineRange {
@@ -37,6 +69,15 @@ pub struct FileStat {
     pub deletions: usize,
     /// Whether the diff marks this file as binary.
     pub binary: bool,
+    /// Git blob identifiers and mode from an `index` line, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<IndexMetadata>,
+    /// Old file modification timestamp from a GNU unified diff header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_timestamp: Option<String>,
+    /// New file modification timestamp from a GNU unified diff header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_timestamp: Option<String>,
     /// Grouped old and new line ranges, tagged with `'-'` or `'+'`.
     pub ranges: Vec<LineRange>,
 }
@@ -69,16 +110,26 @@ pub enum Format {
 /// Added and deleted lines are counted only within diff hunks. Git binary-file
 /// markers set [`FileStat::binary`] instead of contributing line counts.
 pub fn parse(input: &str) -> Vec<FileStat> {
-    parse_with_actual_diffs(input, false)
+    parse_with_options(input, false, false)
 }
 
 /// Parse unified diff text and optionally retain changed lines for each range.
 pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<FileStat> {
+    parse_with_options(input, show_actual_diffs, false)
+}
+
+/// Parse unified diff text with optional changed lines and patch metadata.
+pub fn parse_with_options(
+    input: &str,
+    show_actual_diffs: bool,
+    parse_patch_metadata: bool,
+) -> Vec<FileStat> {
     let mut files: Vec<FileStat> = Vec::new();
     let mut current: Option<usize> = None;
     let mut current_a: Option<String> = None;
     let mut current_b: Option<String> = None;
     let mut old_path: Option<String> = None;
+    let mut old_timestamp: Option<String> = None;
     let mut git_header_pending = false;
     let mut in_hunk = false;
     let mut old_remaining = 0usize;
@@ -134,13 +185,26 @@ pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<File
             });
             git_header_pending = current.is_some();
             old_path = None;
+            old_timestamp = None;
             in_hunk = false;
             continue;
         }
 
+        if line.starts_with("index ") {
+            if parse_patch_metadata {
+                if let (Some(file_index), Some(index_metadata)) = (current, parse_index_line(line))
+                {
+                    files[file_index].index = Some(index_metadata);
+                }
+            }
+            continue;
+        }
+
         if let Some(path) = line.strip_prefix("--- ") {
+            let (_, timestamp) = header_path_and_timestamp(path);
             let path = header_path(path);
             current_a = Some(strip_git_prefix(&path));
+            old_timestamp = parse_patch_metadata.then_some(timestamp).flatten();
             old_path = Some(path);
             in_hunk = false;
             continue;
@@ -148,20 +212,27 @@ pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<File
 
         if let Some(path) = line.strip_prefix("+++ ") {
             if let Some(old_path_value) = old_path.take() {
+                let (_, timestamp) = header_path_and_timestamp(path);
                 let new_path = header_path(path);
                 current_b = Some(strip_git_prefix(&new_path));
+                let new_timestamp = parse_patch_metadata.then_some(timestamp).flatten();
                 let filename = if new_path == "/dev/null" {
                     old_path_value
                 } else {
                     new_path
                 };
-                if git_header_pending {
+                let index = if git_header_pending {
                     let index = current.expect("a pending Git header has a current file");
                     files[index].path = strip_git_prefix(&filename);
+                    index
                 } else {
                     files.push(FileStat::new(filename));
-                    current = Some(files.len() - 1);
-                }
+                    let index = files.len() - 1;
+                    current = Some(index);
+                    index
+                };
+                files[index].old_timestamp = old_timestamp.clone();
+                files[index].new_timestamp = new_timestamp;
                 git_header_pending = false;
             }
             continue;
@@ -202,7 +273,9 @@ pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<File
             if current.is_none() {
                 if let Some(path) = old_path.take() {
                     files.push(FileStat::new(path));
-                    current = Some(files.len() - 1);
+                    let index = files.len() - 1;
+                    current = Some(index);
+                    files[index].old_timestamp = old_timestamp.clone();
                 }
             }
             current_old_range = None;
@@ -228,6 +301,53 @@ pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<File
     }
 
     files
+}
+
+/// Parse the email envelope, headers, and commit message from a format-patch.
+pub fn parse_format_patch_metadata(input: &str) -> FormatPatchMetadata {
+    let mut lines = input.lines().peekable();
+    let envelope = if let Some(line) = lines.peek().filter(|line| line.starts_with("From ")) {
+        let envelope = (*line).to_owned();
+        lines.next();
+        envelope
+    } else {
+        return FormatPatchMetadata::default();
+    };
+
+    let mut headers: Vec<FormatPatchHeader> = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(header) = headers.last_mut() {
+                header.value.push('\n');
+                header.value.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            headers.push(FormatPatchHeader {
+                name: name.to_owned(),
+                value: value.trim_start().to_owned(),
+            });
+        }
+    }
+
+    let mut message_lines = Vec::new();
+    for line in lines {
+        if line == "---" || line.starts_with("diff --git ") {
+            break;
+        }
+        message_lines.push(line);
+    }
+    while message_lines.last().is_some_and(|line| line.is_empty()) {
+        message_lines.pop();
+    }
+
+    FormatPatchMetadata {
+        envelope,
+        headers,
+        message: message_lines.join("\n"),
+    }
 }
 
 /// Render file statistics using the selected output layout.
@@ -615,9 +735,30 @@ fn parse_hunk_range(range: &str) -> Option<HunkRange> {
 }
 
 fn header_path(path: &str) -> String {
-    let path = path.split_once('\t').map_or(path, |(path, _)| path);
-    let tokens = split_quoted_tokens(path);
+    let path = header_path_and_timestamp(path).0;
+    let tokens = split_quoted_tokens(&path);
     tokens.first().cloned().unwrap_or_else(|| path.to_owned())
+}
+
+fn header_path_and_timestamp(header: &str) -> (String, Option<String>) {
+    match header.split_once('\t') {
+        Some((path, timestamp)) => (path.to_owned(), Some(timestamp.to_owned())),
+        None => (header.to_owned(), None),
+    }
+}
+
+fn parse_index_line(line: &str) -> Option<IndexMetadata> {
+    let value = line.strip_prefix("index ")?;
+    let (oids, mode) = match value.split_once(' ') {
+        Some((oids, mode)) => (oids, Some(mode.to_owned())),
+        None => (value, None),
+    };
+    let (old_oid, new_oid) = oids.split_once("..")?;
+    Some(IndexMetadata {
+        old_oid: old_oid.to_owned(),
+        new_oid: new_oid.to_owned(),
+        mode,
+    })
 }
 
 fn binary_paths(line: &str) -> Option<(&str, &str)> {
@@ -670,9 +811,11 @@ fn split_quoted_tokens(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileStat, Format, LineRange, format, format_grouped_line_ranges,
-        format_grouped_line_ranges_with_options, format_stat, format_table, parse,
-        parse_with_actual_diffs, push_grouped_range, split_quoted_tokens,
+        FileStat, Format, FormatPatchHeader, FormatPatchMetadata, IndexMetadata, LineRange, format,
+        format_grouped_line_ranges, format_grouped_line_ranges_with_options,
+        format_split_with_color, format_stat, format_table, format_with_color, parse,
+        parse_format_patch_metadata, parse_with_actual_diffs, parse_with_options,
+        push_grouped_range, split_quoted_tokens,
     };
     use rstest::rstest;
 
@@ -682,6 +825,9 @@ mod tests {
             additions,
             deletions,
             binary,
+            index: None,
+            old_timestamp: None,
+            new_timestamp: None,
             ranges: Vec::new(),
         }
     }
@@ -742,6 +888,9 @@ mod tests {
                 additions: 1,
                 deletions: 1,
                 binary: false,
+                index: None,
+                old_timestamp: None,
+                new_timestamp: None,
                 ranges: vec![
                     LineRange {
                         t: '-',
@@ -776,6 +925,147 @@ mod tests {
     }
 
     #[test]
+    fn parses_git_index_metadata_and_gnu_timestamps() {
+        let git_patch = concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "index 83db48f..bf269f4 100644\n",
+            "--- a/file.txt\n+++ b/file.txt\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let git_file = parse_with_options(git_patch, false, true).remove(0);
+        assert_eq!(
+            git_file.index,
+            Some(IndexMetadata {
+                old_oid: "83db48f".into(),
+                new_oid: "bf269f4".into(),
+                mode: Some("100644".into()),
+            })
+        );
+        assert_eq!(git_file.old_timestamp, None);
+        assert_eq!(git_file.new_timestamp, None);
+        assert!(parse(git_patch).remove(0).index.is_none());
+
+        let gnu_patch = concat!(
+            "--- old/file.txt\t2026-11-13 18:00:00.000000000 -0500\n",
+            "+++ new/file.txt\t2026-11-13 18:01:00.000000000 -0500\n",
+            "@@ -1 +1 @@\n-old\n+new\n",
+        );
+        assert!(parse(gnu_patch).remove(0).old_timestamp.is_none());
+        let gnu_file = parse_with_options(gnu_patch, false, true).remove(0);
+        assert_eq!(gnu_file.path, "new/file.txt");
+        assert_eq!(
+            gnu_file.old_timestamp.as_deref(),
+            Some("2026-11-13 18:00:00.000000000 -0500")
+        );
+        assert_eq!(
+            gnu_file.new_timestamp.as_deref(),
+            Some("2026-11-13 18:01:00.000000000 -0500")
+        );
+
+        let index_without_mode =
+            "diff --git a/file.txt b/file.txt\nindex abc..def\n--- a/file.txt\n+++ b/file.txt\n";
+        assert_eq!(
+            parse_with_options(index_without_mode, false, true)[0]
+                .index
+                .as_ref()
+                .unwrap()
+                .mode,
+            None
+        );
+        let malformed_index =
+            "diff --git a/file.txt b/file.txt\nindex malformed\n--- a/file.txt\n+++ b/file.txt\n";
+        assert_eq!(
+            parse_with_options(malformed_index, false, true)[0].index,
+            None
+        );
+    }
+
+    #[test]
+    fn parses_format_patch_envelope_headers_and_message() {
+        let patch = concat!(
+            "From abcdef1234567890 Mon Sep 17 00:00:00 2001\n",
+            "From: Ada Example <ada@example.test>\n",
+            "Date: Fri, 13 Nov 2026 18:00:00 -0500\n",
+            "Subject: [PATCH] Add metadata parser\n",
+            "X-Review: reviewed\n\tby maintainers\n",
+            "\n",
+            "Add index and timestamp metadata.\n",
+            "Explain how file headers are parsed.\n",
+            "\n",
+            "---\n",
+            " src/lib.rs | 2 +-\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+        );
+        assert_eq!(
+            parse_format_patch_metadata(patch),
+            FormatPatchMetadata {
+                envelope: "From abcdef1234567890 Mon Sep 17 00:00:00 2001".into(),
+                headers: vec![
+                    FormatPatchHeader {
+                        name: "From".into(),
+                        value: "Ada Example <ada@example.test>".into(),
+                    },
+                    FormatPatchHeader {
+                        name: "Date".into(),
+                        value: "Fri, 13 Nov 2026 18:00:00 -0500".into(),
+                    },
+                    FormatPatchHeader {
+                        name: "Subject".into(),
+                        value: "[PATCH] Add metadata parser".into(),
+                    },
+                    FormatPatchHeader {
+                        name: "X-Review".into(),
+                        value: "reviewed\nby maintainers".into(),
+                    },
+                ],
+                message: "Add index and timestamp metadata.\nExplain how file headers are parsed."
+                    .into(),
+            }
+        );
+        assert_eq!(
+            parse_format_patch_metadata("--- a/file\n"),
+            FormatPatchMetadata::default()
+        );
+        assert_eq!(
+            parse_format_patch_metadata("From commit\n"),
+            FormatPatchMetadata {
+                envelope: "From commit".into(),
+                ..FormatPatchMetadata::default()
+            }
+        );
+    }
+
+    #[test]
+    fn parses_format_patch_folded_headers_and_diff_separator() {
+        let patch = concat!(
+            "From abcdef1234567890 Mon Sep 17 00:00:00 2001\n",
+            " orphan continuation\n",
+            "Malformed header\n",
+            "Subject: patch title\n",
+            "\tcontinued title\n",
+            "\n",
+            "Message body\n",
+            "\n",
+            "\n",
+            "diff --git a/file.txt b/file.txt\n",
+        );
+        let metadata = parse_format_patch_metadata(patch);
+        assert_eq!(metadata.headers.len(), 1);
+        assert_eq!(metadata.headers[0].name, "Subject");
+        assert_eq!(metadata.headers[0].value, "patch title\ncontinued title");
+        assert_eq!(metadata.message, "Message body");
+
+        let empty_message = parse_format_patch_metadata("From commit\n\n---\n");
+        assert!(empty_message.headers.is_empty());
+        assert!(empty_message.message.is_empty());
+
+        let diff_separator = parse_format_patch_metadata(
+            "From commit\nSubject: patch\n\nmessage\ndiff --git a/file b/file\n",
+        );
+        assert_eq!(diff_separator.message, "message");
+    }
+
+    #[test]
     fn prints_git_style_stat_and_summary() {
         let files = parse("--- a/file.txt\n+++ b/file.txt\n@@ -1,2 +1,3 @@\n-old\n+new\n+added\n");
         assert_eq!(
@@ -783,6 +1073,41 @@ mod tests {
             "b/file.txt | 3 ++-\n1 file changed, 2 insertions(+), 1 deletion(-)\n"
         );
         assert_eq!(format(&files, Format::Stat), format_stat(&files));
+    }
+
+    #[test]
+    fn formats_split_table_counts_with_and_without_color() {
+        let files = vec![
+            file_stat("source.rs", 1, 1, false),
+            file_stat("image.png", 0, 0, true),
+        ];
+        let (_, plain) = format_split_with_color(&files, Format::Table, false);
+        let (_, colored) = format_split_with_color(&files, Format::Table, true);
+
+        assert!(!plain.contains("\x1b["));
+        assert!(colored.contains("\x1b[32m1\x1b[0m"));
+        assert!(colored.contains("\x1b[31m1\x1b[0m"));
+        let binary_row = colored.lines().nth(2).unwrap();
+        assert!(binary_row.contains("binary"));
+        assert!(!binary_row.contains("\x1b["));
+        assert!(format_with_color(&files, Format::Table, true).contains("\x1b[32m1\x1b[0m"));
+    }
+
+    #[test]
+    fn formats_empty_and_binary_split_stat_output() {
+        assert_eq!(
+            format_split_with_color(&[], Format::Stat, false),
+            (String::new(), "No file changes found.\n".to_owned())
+        );
+
+        let files = vec![
+            file_stat("source.rs", 1, 1, false),
+            file_stat("image.png", 0, 0, true),
+        ];
+        let (paths, counts) = format_split_with_color(&files, Format::Stat, false);
+        assert_eq!(paths, "source.rs\nimage.png\n");
+        assert!(counts.contains("2 +-"));
+        assert!(counts.contains("Bin\n"));
     }
 
     #[test]

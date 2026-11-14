@@ -20,6 +20,22 @@ const RENAME_PATCH: &str = concat!(
     "--- a/old/name.txt\n+++ b/new/name.txt\n",
     "@@ -3 +8 @@\n-old line\n+new line\n",
 );
+const FORMAT_PATCH: &str = concat!(
+    "From abcdef1234567890 Mon Sep 17 00:00:00 2001\n",
+    "From: Ada Example <ada@example.test>\n",
+    "Date: Fri, 13 Nov 2026 18:00:00 -0500\n",
+    "Subject: [PATCH] Update example\n",
+    "\n",
+    "Update the example file.\n",
+    "---\n",
+    " file.txt | 2 +-\n",
+    " 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+    "diff --git a/file.txt b/file.txt\n",
+    "index 83db48f..bf269f4 100644\n",
+    "--- a/file.txt\n",
+    "+++ b/file.txt\n",
+    "@@ -1 +1 @@\n-old\n+new\n",
+);
 const MULTI_FILE_PATCH: &str = concat!(
     "diff --git a/docs/guide.md b/docs/guide.md\n",
     "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -0,0 +1 @@\n+guide\n",
@@ -267,6 +283,157 @@ fn serializes_grouped_ranges_as_yaml() {
     assert_eq!(files[0]["path"], "src/lib.rs");
     assert_eq!(files[0]["ranges"][3]["t"], "+");
     assert_eq!(files[0]["ranges"][3]["e"], 13);
+}
+
+#[test]
+fn parse_patch_flag_adds_git_index_metadata() {
+    let output = run_cli(
+        &["--file", "-", "--parse-patch", "--format", "json"],
+        FORMAT_PATCH,
+    );
+    assert!(output.status.success());
+    let files: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(files[0]["index"]["old_oid"], "83db48f");
+    assert_eq!(files[0]["index"]["new_oid"], "bf269f4");
+    assert_eq!(files[0]["index"]["mode"], "100644");
+    assert!(files[0].get("old_timestamp").is_none());
+}
+
+#[test]
+fn parse_patch_flag_adds_gnu_timestamps() {
+    let gnu_patch = concat!(
+        "--- old/file.txt\t2026-11-13 18:00:00.000000000 -0500\n",
+        "+++ new/file.txt\t2026-11-13 18:01:00.000000000 -0500\n",
+        "@@ -1 +1 @@\n-old\n+new\n",
+    );
+    let output = run_cli(
+        &["--file", "-", "--parse-patch", "--format", "json"],
+        gnu_patch,
+    );
+    assert!(output.status.success());
+    let files: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        files[0]["old_timestamp"],
+        "2026-11-13 18:00:00.000000000 -0500"
+    );
+    assert_eq!(
+        files[0]["new_timestamp"],
+        "2026-11-13 18:01:00.000000000 -0500"
+    );
+}
+
+#[test]
+fn parse_git_format_patch_includes_envelope_headers_and_message() {
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--parse-git-format-patch",
+            "--format",
+            "json",
+        ],
+        FORMAT_PATCH,
+    );
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["format_patch"]["envelope"],
+        "From abcdef1234567890 Mon Sep 17 00:00:00 2001"
+    );
+    assert_eq!(report["format_patch"]["headers"][2]["name"], "Subject");
+    assert_eq!(
+        report["format_patch"]["message"],
+        "Update the example file."
+    );
+    assert_eq!(report["files"][0]["index"]["old_oid"], "83db48f");
+}
+
+#[test]
+fn parse_git_format_patch_yaml_wraps_metadata_and_files() {
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--parse-git-format-patch",
+            "--format",
+            "yaml",
+        ],
+        FORMAT_PATCH,
+    );
+    assert!(output.status.success());
+    let report: serde_yaml::Value = serde_yaml::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format_patch"]["headers"][0]["name"], "From");
+    assert_eq!(report["files"][0]["index"]["old_oid"], "83db48f");
+}
+
+#[test]
+fn parse_git_format_patch_jsonlines_starts_with_metadata_record() {
+    let output = run_cli(
+        &[
+            "--file",
+            "-",
+            "--parse-git-format-patch",
+            "--format",
+            "jsonlines",
+        ],
+        FORMAT_PATCH,
+    );
+    assert!(output.status.success());
+    let records = String::from_utf8(output.stdout).unwrap();
+    let values = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 2);
+    assert!(values[0].get("format_patch").is_some());
+    assert_eq!(values[1]["file"]["path"], "file.txt");
+}
+
+#[test]
+fn parse_git_format_patch_emits_text_envelope() {
+    let output = run_cli(&["--file", "-", "--parse-git-format-patch"], FORMAT_PATCH);
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        report.starts_with("From abcdef1234567890 Mon Sep 17 00:00:00 2001\nFrom: Ada Example")
+    );
+    assert!(report.contains("Subject: [PATCH] Update example"));
+    assert!(report.contains("Update the example file."));
+    assert!(report.contains("file.txt"));
+}
+
+#[test]
+fn parse_git_format_patch_emits_empty_message_cleanly() {
+    let patch = concat!(
+        "From deadbeef Mon Sep 17 00:00:00 2001\n",
+        "From: Ada Example <ada@example.test>\n",
+        "\n",
+        "---\n",
+        "diff --git a/file.txt b/file.txt\n",
+        "index old..new 100644\n",
+        "--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n",
+    );
+    let output = run_cli(&["--file", "-", "--parse-git-format-patch"], patch);
+    assert!(output.status.success());
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.starts_with("From deadbeef Mon Sep 17 00:00:00 2001\n"));
+    assert!(report.contains("file.txt"));
+}
+
+#[test]
+fn parse_git_format_patch_requires_format_patch_input() {
+    let output = run_cli(&["--file", "-", "--parse-git-format-patch"], PATCH);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a format-patch envelope"));
+}
+
+#[test]
+fn patch_metadata_is_omitted_by_default() {
+    let output = run_cli(&["--file", "-", "--format", "json"], FORMAT_PATCH);
+    assert!(output.status.success());
+    let files: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(files.is_array());
+    assert!(files[0].get("index").is_none());
 }
 
 #[test]
