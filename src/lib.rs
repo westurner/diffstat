@@ -609,6 +609,7 @@ pub fn format_stat(files: &[FileStat]) -> String {
     format_stat_with_color(files, false)
 }
 
+/// Render Git-style rows and a summary, optionally coloring the counts and bars.
 fn format_stat_with_color(files: &[FileStat], color: bool) -> String {
     if files.is_empty() {
         return "No file changes found.\n".to_owned();
@@ -649,6 +650,9 @@ fn format_stat_with_color(files: &[FileStat], color: bool) -> String {
     output
 }
 
+/// Append a proportional additions/deletions bar, capped at 50 characters.
+///
+/// No bar is written when the file has no changed lines.
 fn write_stat_bar(output: &mut String, file: &FileStat, color: bool) {
     let changed = file.changed_lines();
     if changed > 0 {
@@ -671,11 +675,13 @@ fn write_stat_bar(output: &mut String, file: &FileStat, color: bool) {
     }
 }
 
+/// Left-pad `text` to at least `width` characters, then append it with color.
 fn write_aligned(output: &mut String, text: &str, width: usize, color: Option<&str>) {
     output.extend(std::iter::repeat_n(' ', width.saturating_sub(text.len())));
     write_colored(output, text, color);
 }
 
+/// Append text, wrapping it in an ANSI color sequence when `color` is set.
 fn write_colored(output: &mut String, text: &str, color: Option<&str>) {
     if let Some(color) = color {
         write!(output, "\x1b[{color}m{text}\x1b[0m").unwrap();
@@ -684,6 +690,7 @@ fn write_colored(output: &mut String, text: &str, color: Option<&str>) {
     }
 }
 
+/// Append file and line-count totals, using Git singular nouns when requested.
 fn write_summary(output: &mut String, files: &[FileStat], git_grammar: bool, color: bool) {
     let insertions: usize = files.iter().map(|file| file.additions).sum();
     let deletions: usize = files.iter().map(|file| file.deletions).sum();
@@ -709,13 +716,17 @@ fn write_summary(output: &mut String, files: &[FileStat], git_grammar: bool, col
     writeln!(output, " {}(-)", deletion_noun).unwrap();
 }
 
+/// The starting line and line count for one side of a unified-diff hunk.
 #[derive(Clone, Copy)]
 struct HunkRange {
+    /// One-based line number at which the range begins.
     start: usize,
+    /// Number of lines on this side of the hunk.
     count: usize,
 }
 
 impl HunkRange {
+    /// Convert this hunk side into an inclusive line range, omitting empty sides.
     fn line_range(self, t: char, show_actual_diffs: bool, a: &str, b: &str) -> Option<LineRange> {
         if self.count == 0 {
             None
@@ -732,6 +743,9 @@ impl HunkRange {
     }
 }
 
+/// Merge a range into the most recent matching range when they overlap or touch.
+///
+/// Returns the index of the merged or newly appended range.
 fn push_grouped_range(ranges: &mut Vec<LineRange>, range: LineRange) -> usize {
     if let Some(index) = ranges.iter().rposition(|previous| {
         previous.t == range.t && previous.a == range.a && previous.b == range.b
@@ -746,6 +760,7 @@ fn push_grouped_range(ranges: &mut Vec<LineRange>, range: LineRange) -> usize {
     index
 }
 
+/// Append a changed diff line when actual-line capture is enabled for the range.
 fn append_actual_diff_line(range: &mut LineRange, line: &str) {
     if let Some(diff) = range.d.as_mut() {
         if !diff.is_empty() {
@@ -755,6 +770,7 @@ fn append_actual_diff_line(range: &mut LineRange, line: &str) {
     }
 }
 
+/// Parse the old and new ranges from a unified-diff hunk header.
 fn hunk_ranges(line: &str) -> Option<(HunkRange, HunkRange)> {
     let mut parts = line.split_whitespace();
     if parts.next()? != "@@" {
@@ -765,6 +781,7 @@ fn hunk_ranges(line: &str) -> Option<(HunkRange, HunkRange)> {
     Some((parse_hunk_range(old_range)?, parse_hunk_range(new_range)?))
 }
 
+/// Parse a hunk range in `start` or `start,count` form; an omitted count is one.
 fn parse_hunk_range(range: &str) -> Option<HunkRange> {
     let (start, count) = if let Some((start, count)) = range.split_once(',') {
         (start, count.parse().ok()?)
@@ -777,12 +794,14 @@ fn parse_hunk_range(range: &str) -> Option<HunkRange> {
     })
 }
 
+/// Remove a header timestamp and surrounding Git quoting from a file path.
 fn header_path(path: &str) -> String {
     let path = header_path_and_timestamp(path).0;
     let tokens = split_quoted_tokens(&path);
     tokens.first().cloned().unwrap_or_else(|| path.to_owned())
 }
 
+/// Split a unified-diff file header into its path and optional tab-delimited timestamp.
 fn header_path_and_timestamp(header: &str) -> (String, Option<String>) {
     match header.split_once('\t') {
         Some((path, timestamp)) => (path.to_owned(), Some(timestamp.to_owned())),
@@ -790,6 +809,7 @@ fn header_path_and_timestamp(header: &str) -> (String, Option<String>) {
     }
 }
 
+/// Parse a Git `index` line, rejecting missing or non-hexadecimal object IDs.
 fn parse_index_line(line: &str) -> Option<IndexMetadata> {
     let value = line.strip_prefix("index ")?;
     let (oids, mode) = match value.split_once(' ') {
@@ -811,6 +831,7 @@ fn parse_index_line(line: &str) -> Option<IndexMetadata> {
     })
 }
 
+/// Extract the two paths from a `Binary files ... and ... differ` marker.
 fn binary_paths(line: &str) -> Option<(&str, &str)> {
     let body = line
         .strip_prefix("Binary files ")?
@@ -819,6 +840,7 @@ fn binary_paths(line: &str) -> Option<(&str, &str)> {
     Some((old_path, new_path))
 }
 
+/// Remove one leading Git side prefix (`a/` or `b/`) from a path.
 fn strip_git_prefix(path: &str) -> String {
     path.strip_prefix("a/")
         .or_else(|| path.strip_prefix("b/"))
@@ -826,6 +848,7 @@ fn strip_git_prefix(path: &str) -> String {
         .to_owned()
 }
 
+/// Split Git-quoted path tokens on unquoted whitespace and unescape quoted characters.
 fn split_quoted_tokens(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut token = String::new();
