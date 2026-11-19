@@ -126,6 +126,52 @@ pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<File
     parse_with_options(input, show_actual_diffs, false)
 }
 
+/// Render a Git-style unified diff for one file's old and new contents.
+///
+/// `None` represents a missing side (file creation or deletion). Binary or
+/// non-UTF-8 content is represented with Git's binary-file marker. Identical
+/// contents produce an empty string.
+pub fn unified_diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
+    if old == new {
+        return String::new();
+    }
+
+    let old_name = old
+        .map(|_| format!("a/{path}"))
+        .unwrap_or_else(|| "/dev/null".into());
+    let new_name = new
+        .map(|_| format!("b/{path}"))
+        .unwrap_or_else(|| "/dev/null".into());
+    let mut output = format!("diff --git a/{path} b/{path}\n");
+    if old.is_none() {
+        output.push_str("new file mode 100644\n");
+    } else if new.is_none() {
+        output.push_str("deleted file mode 100644\n");
+    }
+
+    let old_bytes = old.unwrap_or_default();
+    let new_bytes = new.unwrap_or_default();
+    let old_text = (!old_bytes.contains(&0))
+        .then(|| std::str::from_utf8(old_bytes).ok())
+        .flatten();
+    let new_text = (!new_bytes.contains(&0))
+        .then(|| std::str::from_utf8(new_bytes).ok())
+        .flatten();
+    if let (Some(old_text), Some(new_text)) = (old_text, new_text) {
+        let diff = similar::TextDiff::from_lines(old_text, new_text);
+        output.push_str(
+            &diff
+                .unified_diff()
+                .context_radius(3)
+                .header(&old_name, &new_name)
+                .to_string(),
+        );
+    } else {
+        output.push_str(&format!("Binary files {old_name} and {new_name} differ\n"));
+    }
+    output
+}
+
 /// Parse unified diff text with optional changed lines and patch metadata.
 ///
 /// When `show_actual_diffs` is true, changed lines are retained in each range's
@@ -888,7 +934,7 @@ mod tests {
         format_grouped_line_ranges, format_grouped_line_ranges_with_options,
         format_split_with_color, format_stat, format_table, format_with_color, parse,
         parse_format_patch_metadata, parse_with_actual_diffs, parse_with_options,
-        push_grouped_range, split_quoted_tokens,
+        push_grouped_range, split_quoted_tokens, unified_diff,
     };
     use rstest::rstest;
 
@@ -903,6 +949,30 @@ mod tests {
             new_timestamp: None,
             ranges: Vec::new(),
         }
+    }
+
+    #[test]
+    fn generates_git_style_diffs_for_text_add_delete_and_binary_files() {
+        assert!(unified_diff("same.txt", Some(b"same\n"), Some(b"same\n")).is_empty());
+
+        let changed = unified_diff("edit.txt", Some(b"old\n"), Some(b"new\n"));
+        assert!(changed.starts_with("diff --git a/edit.txt b/edit.txt\n"));
+        assert!(changed.contains("--- a/edit.txt\n+++ b/edit.txt\n"));
+        let parsed = parse(&changed);
+        assert_eq!(parsed[0].additions, 1);
+        assert_eq!(parsed[0].deletions, 1);
+        assert!(format_stat(&parsed).contains("1 file changed, 1 insertion(+), 1 deletion(-)"));
+
+        let added = unified_diff("new.txt", None, Some(b"new\n"));
+        assert!(added.contains("new file mode 100644"));
+        assert!(added.contains("--- /dev/null\n+++ b/new.txt\n"));
+        let deleted = unified_diff("old.txt", Some(b"old\n"), None);
+        assert!(deleted.contains("deleted file mode 100644"));
+        assert!(deleted.contains("--- a/old.txt\n+++ /dev/null\n"));
+
+        let binary = unified_diff("image.bin", Some(b"\0old"), Some(b"\0new"));
+        assert!(binary.contains("Binary files a/image.bin and b/image.bin differ"));
+        assert!(parse(&binary)[0].binary);
     }
 
     fn file_stat_with_ranges(
