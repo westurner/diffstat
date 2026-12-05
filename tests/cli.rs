@@ -50,6 +50,14 @@ fn run_cli(arguments: &[&str], stdin_text: &str) -> Output {
 }
 
 fn run_cli_with_env(arguments: &[&str], stdin_text: &str, environment: &[(&str, &str)]) -> Output {
+    run_cli_bytes_with_env(arguments, stdin_text.as_bytes(), environment)
+}
+
+fn run_cli_bytes_with_env(
+    arguments: &[&str],
+    stdin_bytes: &[u8],
+    environment: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_diffstat"));
     command
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -67,7 +75,7 @@ fn run_cli_with_env(arguments: &[&str], stdin_text: &str, environment: &[(&str, 
         .stdin
         .take()
         .expect("piped stdin")
-        .write_all(stdin_text.as_bytes())
+        .write_all(stdin_bytes)
         .expect("write stdin");
     child.wait_with_output().expect("wait for diffstat")
 }
@@ -652,4 +660,112 @@ fn reports_file_read_error_with_exit_code_two() {
     let output = run_cli(&["--file", missing_path.to_str().unwrap()], "");
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("diffstat: "));
+}
+
+#[test]
+fn handles_invalid_utf8_from_stdin_file_and_patterns() {
+    let patch: &[u8] = b"diff -Naur a/image.png b/image.png\n--- a/image.png\t2026-05-22\n+++ b/image.png\t1970-01-01\n@@ -1,2 +0,0 @@\n-\x89PNG\r\n-\x00\x00\x00\rIHDR\xff\n";
+    let stdin_output = run_cli_bytes_with_env(
+        &["--file", "-", "--format", "json", "--show-actual-diffs"],
+        patch,
+        &[],
+    );
+    assert!(stdin_output.status.success());
+    let files: serde_json::Value = serde_json::from_slice(&stdin_output.stdout).unwrap();
+    assert_eq!(files[0]["path"], "b/image.png");
+    assert_eq!(files[0]["deletions"], 2);
+    assert_eq!(files[0]["additions"], 0);
+    assert_eq!(
+        files[0]["ranges"][0]["d"]["display"],
+        "-%89PNG%0D\n-%00%00%00%0DIHDR%FF"
+    );
+    assert_eq!(
+        files[0]["ranges"][0]["d"]["bytes"],
+        serde_json::json!([
+            45, 137, 80, 78, 71, 13, 10, 45, 0, 0, 0, 13, 73, 72, 68, 82, 255
+        ])
+    );
+
+    let diff_path =
+        std::env::temp_dir().join(format!("diffstat-invalid-utf8-{}.diff", std::process::id()));
+    let pattern_path = std::env::temp_dir().join(format!(
+        "diffstat-invalid-utf8-patterns-{}.txt",
+        std::process::id()
+    ));
+    let multi_patch: &[u8] = b"--- a/keep.txt\n+++ b/keep.txt\n@@ -1 +1 @@\n-\xff\n+\xfe\n--- a/drop-\xe9.txt\n+++ b/drop-\xe9.txt\n@@ -1 +1 @@\n-a\n+b\n";
+    std::fs::write(&diff_path, multi_patch).unwrap();
+    std::fs::write(&pattern_path, b"*drop-\xe9*\n").unwrap();
+
+    let file_output = run_cli_bytes_with_env(
+        &[
+            "--file",
+            diff_path.to_str().unwrap(),
+            "--exclude-from",
+            pattern_path.to_str().unwrap(),
+            "--stat",
+        ],
+        b"",
+        &[],
+    );
+    std::fs::remove_file(&diff_path).unwrap();
+    std::fs::remove_file(&pattern_path).unwrap();
+
+    assert!(file_output.status.success());
+    let report = String::from_utf8(file_output.stdout).unwrap();
+    assert!(report.contains("b/keep.txt"));
+    assert!(!report.contains("drop-"));
+    assert!(report.contains("1 file changed, 1 insertion(+), 1 deletion(-)"));
+}
+
+#[test]
+fn displays_and_serializes_invalid_utf8_paths_losslessly() {
+    let patch = b"--- a/caf\xe9.txt\n+++ b/caf\xe9.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let output = run_cli_bytes_with_env(&["--file", "-", "--stat"], patch, &[]);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("b/caf%E9.txt | 2 +-"));
+
+    let output = run_cli_bytes_with_env(&["--file", "-", "--format", "json"], patch, &[]);
+    assert!(output.status.success());
+    let files: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        files[0]["path"],
+        serde_json::json!({
+            "display": "b/caf%E9.txt",
+            "bytes": [98, 47, 99, 97, 102, 233, 46, 116, 120, 116]
+        })
+    );
+}
+
+#[test]
+fn serializes_invalid_format_patch_metadata_losslessly() {
+    let patch = b"From commit-\xff\nSubject: change-\xfe\n\nMessage \xfd\n---\n";
+    let output = run_cli_bytes_with_env(
+        &[
+            "--file",
+            "-",
+            "--parse-git-format-patch",
+            "--format",
+            "json",
+        ],
+        patch,
+        &[],
+    );
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["format_patch"]["envelope"],
+        serde_json::json!({
+            "display": "From commit-%FF",
+            "bytes": [70, 114, 111, 109, 32, 99, 111, 109, 109, 105, 116, 45, 255]
+        })
+    );
+    assert_eq!(
+        report["format_patch"]["headers"][0]["value"]["bytes"],
+        serde_json::json!([99, 104, 97, 110, 103, 101, 45, 254])
+    );
+    assert_eq!(
+        report["format_patch"]["message"]["bytes"],
+        serde_json::json!([77, 101, 115, 115, 97, 103, 101, 32, 253])
+    );
 }

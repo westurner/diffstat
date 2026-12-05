@@ -6,7 +6,71 @@
 
 use std::fmt::Write as _;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeMap};
+
+const ESCAPE_PREFIX: char = '\u{F0000}';
+const INVALID_BYTE_BASE: u32 = 0xF0100;
+
+/// A byte string that preserves invalid UTF-8 while remaining serializable.
+///
+/// Valid UTF-8 serializes as an ordinary string. Invalid UTF-8 serializes as
+/// an object containing a reversible `display` string and the original `bytes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ByteString(Vec<u8>);
+
+impl ByteString {
+    /// Create a byte string without decoding or modifying its contents.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the exact bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Return a reversible printable form, escaping invalid bytes as `%XX`.
+    ///
+    /// Literal percent signs are escaped as `%25` when the value contains
+    /// invalid UTF-8, so the representation can be decoded without ambiguity.
+    pub fn display_lossless(&self) -> String {
+        display_bytes_losslessly(&self.0)
+    }
+
+    /// Return a reversible UTF-8 key suitable for matching byte-aware globs.
+    ///
+    /// This encoding is intended for matching only; use [`Self::display_lossless`]
+    /// for output.
+    pub fn glob_key(&self) -> String {
+        encode_lossless_bytes(&self.0)
+    }
+
+    fn from_encoded(value: &str) -> Self {
+        Self(decode_lossless_text(value))
+    }
+}
+
+impl From<&str> for ByteString {
+    fn from(value: &str) -> Self {
+        Self::new(value.as_bytes().to_vec())
+    }
+}
+
+impl Serialize for ByteString {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if let Ok(value) = std::str::from_utf8(&self.0) {
+            return serializer.serialize_str(value);
+        }
+
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("display", &self.display_lossless())?;
+        map.serialize_entry("bytes", &self.0)?;
+        map.end()
+    }
+}
 
 /// Blob identifiers and optional mode from a Git `index` header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -20,6 +84,18 @@ pub struct IndexMetadata {
     pub mode: Option<String>,
 }
 
+/// Git index metadata whose values preserve arbitrary input bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ByteIndexMetadata {
+    /// Old blob identifier.
+    pub old_oid: ByteString,
+    /// New blob identifier.
+    pub new_oid: ByteString,
+    /// Git file mode, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ByteString>,
+}
+
 /// A header field from a Git format-patch email envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FormatPatchHeader {
@@ -27,6 +103,15 @@ pub struct FormatPatchHeader {
     pub name: String,
     /// Header value, with continuation lines appended using newline separators.
     pub value: String,
+}
+
+/// A format-patch header whose values preserve arbitrary input bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ByteFormatPatchHeader {
+    /// Header field name, such as `From`, `Date`, or `Subject`.
+    pub name: ByteString,
+    /// Header value, with continuation lines appended using newline separators.
+    pub value: ByteString,
 }
 
 /// Email-style metadata at the start of a `git format-patch` file.
@@ -42,6 +127,17 @@ pub struct FormatPatchMetadata {
     pub headers: Vec<FormatPatchHeader>,
     /// Commit message body before the patch separator.
     pub message: String,
+}
+
+/// Email-style metadata at the start of a format-patch, preserving raw bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ByteFormatPatchMetadata {
+    /// The mbox `From <commit> ...` envelope line.
+    pub envelope: ByteString,
+    /// Ordered RFC-style header fields.
+    pub headers: Vec<ByteFormatPatchHeader>,
+    /// Commit message body before the patch separator.
+    pub message: ByteString,
 }
 
 /// A grouped line range from the old or new version of a file.
@@ -60,6 +156,24 @@ pub struct LineRange {
     /// Actual changed diff lines, populated when requested. (diff)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub d: Option<String>,
+}
+
+/// A grouped line range whose filenames and changed lines preserve raw bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ByteLineRange {
+    /// `'-'` for deleted lines or `'+'` for added lines.
+    pub t: char,
+    /// Old filename for the hunk.
+    pub a: ByteString,
+    /// New filename for the hunk.
+    pub b: ByteString,
+    /// First changed line, using one-based line numbering.
+    pub s: usize,
+    /// Last changed line, inclusive.
+    pub e: usize,
+    /// Actual changed diff lines, populated when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub d: Option<ByteString>,
 }
 
 /// Change counts and binary-file status for one file in a diff.
@@ -86,6 +200,67 @@ pub struct FileStat {
     pub ranges: Vec<LineRange>,
 }
 
+/// Change counts and byte-preserving paths and metadata for one file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ByteFileStat {
+    /// Path of the changed file, with Git's `a/` or `b/` prefix removed.
+    pub path: ByteString,
+    /// Number of added lines in the file's diff hunks.
+    pub additions: usize,
+    /// Number of deleted lines in the file's diff hunks.
+    pub deletions: usize,
+    /// Whether the diff marks this file as binary.
+    pub binary: bool,
+    /// Git blob identifiers and mode from an `index` line, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<ByteIndexMetadata>,
+    /// Old file modification timestamp from a GNU unified-diff header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_timestamp: Option<ByteString>,
+    /// New file modification timestamp from a GNU unified-diff header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_timestamp: Option<ByteString>,
+    /// Grouped old and new line ranges, tagged with `'-'` or `'+'`.
+    pub ranges: Vec<ByteLineRange>,
+}
+
+impl ByteFileStat {
+    /// Convert to the existing text-oriented type using reversible byte escapes.
+    pub fn to_file_stat(&self) -> FileStat {
+        FileStat {
+            path: self.path.display_lossless(),
+            additions: self.additions,
+            deletions: self.deletions,
+            binary: self.binary,
+            index: self.index.as_ref().map(|index| IndexMetadata {
+                old_oid: index.old_oid.display_lossless(),
+                new_oid: index.new_oid.display_lossless(),
+                mode: index.mode.as_ref().map(ByteString::display_lossless),
+            }),
+            old_timestamp: self
+                .old_timestamp
+                .as_ref()
+                .map(ByteString::display_lossless),
+            new_timestamp: self
+                .new_timestamp
+                .as_ref()
+                .map(ByteString::display_lossless),
+            ranges: self
+                .ranges
+                .iter()
+                .map(|range| LineRange {
+                    t: range.t,
+                    a: range.a.display_lossless(),
+                    b: range.b.display_lossless(),
+                    s: range.s,
+                    e: range.e,
+                    d: range.d.as_ref().map(ByteString::display_lossless),
+                })
+                .collect(),
+        }
+    }
+}
+
 impl FileStat {
     fn new(path: String) -> Self {
         Self {
@@ -109,12 +284,164 @@ pub enum Format {
     Stat,
 }
 
+fn is_invalid_byte_marker(character: char) -> bool {
+    let value = character as u32;
+    (INVALID_BYTE_BASE..=INVALID_BYTE_BASE + u8::MAX as u32).contains(&value)
+}
+
+fn append_encoded_valid_text(output: &mut String, text: &str) {
+    for character in text.chars() {
+        if character == ESCAPE_PREFIX || is_invalid_byte_marker(character) {
+            output.push(ESCAPE_PREFIX);
+        }
+        output.push(character);
+    }
+}
+
+fn encode_lossless_bytes(input: &[u8]) -> String {
+    let mut output = String::new();
+    let mut remaining = input;
+
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(text) => {
+                append_encoded_valid_text(&mut output, text);
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                let valid_text = std::str::from_utf8(&remaining[..valid_up_to])
+                    .expect("valid_up_to always marks a UTF-8 boundary");
+                append_encoded_valid_text(&mut output, valid_text);
+
+                let invalid_len = error.error_len().unwrap_or(remaining.len() - valid_up_to);
+                for byte in &remaining[valid_up_to..valid_up_to + invalid_len] {
+                    let marker = INVALID_BYTE_BASE + u32::from(*byte);
+                    output.push(char::from_u32(marker).expect("private-use marker is a char"));
+                }
+                remaining = &remaining[valid_up_to + invalid_len..];
+            }
+        }
+    }
+
+    output
+}
+
+fn decode_lossless_text(input: &str) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut characters = input.chars().peekable();
+
+    while let Some(character) = characters.next() {
+        if character == ESCAPE_PREFIX {
+            if let Some(next) = characters.peek().copied()
+                && (next == ESCAPE_PREFIX || is_invalid_byte_marker(next))
+            {
+                characters.next();
+                let mut encoded = [0; 4];
+                output.extend_from_slice(next.encode_utf8(&mut encoded).as_bytes());
+                continue;
+            }
+            let mut encoded = [0; 4];
+            output.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+        } else if is_invalid_byte_marker(character) {
+            output.push((character as u32 - INVALID_BYTE_BASE) as u8);
+        } else {
+            let mut encoded = [0; 4];
+            output.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+        }
+    }
+
+    output
+}
+
+fn append_display_text(output: &mut String, text: &str) {
+    for character in text.chars() {
+        if character == '%' {
+            output.push_str("%25");
+        } else if character.is_ascii_control() && character != '\n' {
+            let mut encoded = [0; 4];
+            for byte in character.encode_utf8(&mut encoded).as_bytes() {
+                write!(output, "%{byte:02X}").unwrap();
+            }
+        } else {
+            output.push(character);
+        }
+    }
+}
+
+fn display_bytes_losslessly(input: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(input) {
+        return text.to_owned();
+    }
+
+    let mut output = String::new();
+    let mut remaining = input;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(text) => {
+                append_display_text(&mut output, text);
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                let valid_text = std::str::from_utf8(&remaining[..valid_up_to])
+                    .expect("valid_up_to always marks a UTF-8 boundary");
+                append_display_text(&mut output, valid_text);
+
+                let invalid_len = error.error_len().unwrap_or(remaining.len() - valid_up_to);
+                for byte in &remaining[valid_up_to..valid_up_to + invalid_len] {
+                    write!(&mut output, "%{byte:02X}").unwrap();
+                }
+                remaining = &remaining[valid_up_to + invalid_len..];
+            }
+        }
+    }
+    output
+}
+
+fn byte_file_stat_from_encoded(file: FileStat) -> ByteFileStat {
+    ByteFileStat {
+        path: ByteString::from_encoded(&file.path),
+        additions: file.additions,
+        deletions: file.deletions,
+        binary: file.binary,
+        index: file.index.map(|index| ByteIndexMetadata {
+            old_oid: ByteString::from_encoded(&index.old_oid),
+            new_oid: ByteString::from_encoded(&index.new_oid),
+            mode: index.mode.map(|mode| ByteString::from_encoded(&mode)),
+        }),
+        old_timestamp: file
+            .old_timestamp
+            .map(|timestamp| ByteString::from_encoded(&timestamp)),
+        new_timestamp: file
+            .new_timestamp
+            .map(|timestamp| ByteString::from_encoded(&timestamp)),
+        ranges: file
+            .ranges
+            .into_iter()
+            .map(|range| ByteLineRange {
+                t: range.t,
+                a: ByteString::from_encoded(&range.a),
+                b: ByteString::from_encoded(&range.b),
+                s: range.s,
+                e: range.e,
+                d: range.d.map(|diff| ByteString::from_encoded(&diff)),
+            })
+            .collect(),
+    }
+}
+
 /// Parse unified diff text into per-file statistics.
 ///
 /// Added and deleted lines are counted only within diff hunks. Git binary-file
 /// markers set [`FileStat::binary`] instead of contributing line counts.
 pub fn parse(input: &str) -> Vec<FileStat> {
     parse_with_options(input, false, false)
+}
+
+/// Parse unified diff bytes into per-file statistics without losing bytes.
+pub fn parse_bytes(input: &[u8]) -> Vec<ByteFileStat> {
+    parse_bytes_with_options(input, false, false)
 }
 
 /// Parse unified diff text and optionally retain changed lines for each range.
@@ -124,6 +451,11 @@ pub fn parse(input: &str) -> Vec<FileStat> {
 /// [`parse_with_options`] to enable Git index and GNU timestamp parsing.
 pub fn parse_with_actual_diffs(input: &str, show_actual_diffs: bool) -> Vec<FileStat> {
     parse_with_options(input, show_actual_diffs, false)
+}
+
+/// Parse unified diff bytes and optionally retain changed lines for each range.
+pub fn parse_bytes_with_actual_diffs(input: &[u8], show_actual_diffs: bool) -> Vec<ByteFileStat> {
+    parse_bytes_with_options(input, show_actual_diffs, false)
 }
 
 /// Render a Git-style unified diff for one file's old and new contents.
@@ -172,6 +504,22 @@ pub fn unified_diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Strin
     output
 }
 
+/// Parse unified diff bytes with optional changed lines and patch metadata.
+pub fn parse_bytes_with_options(
+    input: &[u8],
+    show_actual_diffs: bool,
+    parse_patch_metadata: bool,
+) -> Vec<ByteFileStat> {
+    parse_with_options(
+        &encode_lossless_bytes(input),
+        show_actual_diffs,
+        parse_patch_metadata,
+    )
+    .into_iter()
+    .map(byte_file_stat_from_encoded)
+    .collect()
+}
+
 /// Parse unified diff text with optional changed lines and patch metadata.
 ///
 /// When `show_actual_diffs` is true, changed lines are retained in each range's
@@ -203,7 +551,12 @@ pub fn parse_with_options(
     let mut current_old_range = None;
     let mut current_new_range = None;
 
-    for line in input.lines() {
+    for raw_line in input.split_terminator('\n') {
+        let line = if in_hunk {
+            raw_line
+        } else {
+            raw_line.strip_suffix('\r').unwrap_or(raw_line)
+        };
         if in_hunk {
             let file_index = current.expect("an active hunk always has a current file");
             let Some(marker) = line.chars().next() else {
@@ -376,7 +729,10 @@ pub fn parse_with_options(
 /// appended to the preceding field, and the message ends at the `---` patch
 /// separator or the first `diff --git` line. The diff itself is not parsed.
 pub fn parse_format_patch_metadata(input: &str) -> FormatPatchMetadata {
-    let mut lines = input.lines().peekable();
+    let mut lines = input
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .peekable();
     let envelope = if let Some(line) = lines.peek().filter(|line| line.starts_with("From ")) {
         let envelope = (*line).to_owned();
         lines.next();
@@ -418,6 +774,23 @@ pub fn parse_format_patch_metadata(input: &str) -> FormatPatchMetadata {
         envelope,
         headers,
         message: message_lines.join("\n"),
+    }
+}
+
+/// Parse the email envelope, headers, and commit message from format-patch bytes.
+pub fn parse_format_patch_metadata_bytes(input: &[u8]) -> ByteFormatPatchMetadata {
+    let metadata = parse_format_patch_metadata(&encode_lossless_bytes(input));
+    ByteFormatPatchMetadata {
+        envelope: ByteString::from_encoded(&metadata.envelope),
+        headers: metadata
+            .headers
+            .into_iter()
+            .map(|header| ByteFormatPatchHeader {
+                name: ByteString::from_encoded(&header.name),
+                value: ByteString::from_encoded(&header.value),
+            })
+            .collect(),
+        message: ByteString::from_encoded(&metadata.message),
     }
 }
 
@@ -930,11 +1303,13 @@ fn split_quoted_tokens(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileStat, Format, FormatPatchHeader, FormatPatchMetadata, IndexMetadata, LineRange, format,
-        format_grouped_line_ranges, format_grouped_line_ranges_with_options,
-        format_split_with_color, format_stat, format_table, format_with_color, parse,
-        parse_format_patch_metadata, parse_with_actual_diffs, parse_with_options,
-        push_grouped_range, split_quoted_tokens, unified_diff,
+        FileStat, Format, FormatPatchHeader, FormatPatchMetadata, IndexMetadata, LineRange,
+        decode_lossless_text, encode_lossless_bytes, format, format_grouped_line_ranges,
+        format_grouped_line_ranges_with_options, format_split_with_color, format_stat,
+        format_table, format_with_color, parse, parse_bytes, parse_bytes_with_actual_diffs,
+        parse_bytes_with_options, parse_format_patch_metadata, parse_format_patch_metadata_bytes,
+        parse_with_actual_diffs, parse_with_options, push_grouped_range, split_quoted_tokens,
+        unified_diff,
     };
     use rstest::rstest;
 
@@ -1592,5 +1967,105 @@ mod tests {
     fn snapshots_singular_stat_summary() {
         let files = vec![file_stat("single.txt", 1, 1, false)];
         insta::assert_snapshot!("singular_stat_summary", format(&files, Format::Stat));
+    }
+
+    #[test]
+    fn parses_invalid_utf8_bytes_losslessly() {
+        let patch = b"diff --git a/caf\xe9.bin b/caf\xe9.bin\nindex 83db48f..bf269f4 100644\n--- a/caf\xe9.bin\t2026-11-13\n+++ b/caf\xe9.bin\t2026-11-14\n@@ -1 +1 @@\n-\x89PNG\r\n+\xff\xfe\n";
+        let basic = parse_bytes(patch);
+        assert_eq!(basic.len(), 1);
+        assert_eq!(basic[0].path.as_bytes(), b"caf\xe9.bin");
+        assert_eq!(basic[0].additions, 1);
+        assert_eq!(basic[0].deletions, 1);
+        assert!(basic[0].index.is_none());
+
+        let with_diffs = parse_bytes_with_actual_diffs(patch, true);
+        assert_eq!(
+            with_diffs[0].ranges[0].d.as_ref().unwrap().as_bytes(),
+            b"-\x89PNG\r"
+        );
+        assert_eq!(
+            with_diffs[0].ranges[1].d.as_ref().unwrap().as_bytes(),
+            b"+\xff\xfe"
+        );
+
+        let with_meta = parse_bytes_with_options(patch, false, true);
+        assert_eq!(
+            with_meta[0].index,
+            Some(super::ByteIndexMetadata {
+                old_oid: "83db48f".into(),
+                new_oid: "bf269f4".into(),
+                mode: Some("100644".into()),
+            })
+        );
+        assert_eq!(
+            with_meta[0].old_timestamp.as_ref().unwrap().as_bytes(),
+            b"2026-11-13"
+        );
+        assert_eq!(
+            with_meta[0].new_timestamp.as_ref().unwrap().as_bytes(),
+            b"2026-11-14"
+        );
+
+        let format_patch =
+            b"From abcdef Mon Sep 17 00:00:00 2001\nSubject: Fix \xe9\n\nBody \xff\n---\n";
+        let metadata = parse_format_patch_metadata_bytes(format_patch);
+        assert_eq!(metadata.headers[0].value.as_bytes(), b"Fix \xe9");
+        assert_eq!(metadata.message.as_bytes(), b"Body \xff");
+    }
+
+    #[test]
+    fn lossless_byte_codec_preserves_invalid_bytes_and_reserved_unicode() {
+        let mut input = vec![
+            b'%', 0xff, 0xf3, 0xb0, 0x84, 0x80, // literal U+F0100 (reserved marker range)
+        ];
+        let mut prefix = [0; 4];
+        input.extend_from_slice(super::ESCAPE_PREFIX.encode_utf8(&mut prefix).as_bytes());
+        let encoded = encode_lossless_bytes(&input);
+        assert_eq!(decode_lossless_text(&encoded), input);
+        assert_eq!(
+            super::display_bytes_losslessly(&input),
+            "%25%FF\u{F0100}\u{F0000}"
+        );
+        assert_eq!(
+            super::decode_lossless_text(&format!("{}\u{F0100}", super::ESCAPE_PREFIX)),
+            "\u{F0100}".as_bytes()
+        );
+        assert_eq!(
+            super::decode_lossless_text(&format!("{}x", super::ESCAPE_PREFIX)),
+            format!("{}x", super::ESCAPE_PREFIX).as_bytes()
+        );
+        assert_eq!(
+            super::decode_lossless_text(&super::ESCAPE_PREFIX.to_string()),
+            super::ESCAPE_PREFIX.to_string().as_bytes()
+        );
+        assert_eq!(
+            decode_lossless_text(&encode_lossless_bytes(&[0xf0, 0x9f])),
+            [0xf0, 0x9f]
+        );
+        assert_eq!(encode_lossless_bytes(&[]), "");
+        assert_eq!(
+            super::display_bytes_losslessly(b"%\xff\n\r\0"),
+            "%25%FF\n%0D%00"
+        );
+    }
+
+    #[test]
+    fn byte_string_serializes_valid_text_and_invalid_bytes() {
+        let valid = super::ByteString::new("source.rs".as_bytes().to_vec());
+        assert_eq!(valid.display_lossless(), "source.rs");
+        assert_eq!(
+            serde_json::to_value(valid).unwrap(),
+            serde_json::Value::String("source.rs".into())
+        );
+
+        let invalid = super::ByteString::new(b"path-\xff".to_vec());
+        assert_eq!(
+            serde_json::to_value(invalid).unwrap(),
+            serde_json::json!({
+                "display": "path-%FF",
+                "bytes": [112, 97, 116, 104, 45, 255]
+            })
+        );
     }
 }

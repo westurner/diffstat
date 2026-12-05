@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use diffstat::{
-    FileStat, Format, FormatPatchMetadata, format_grouped_line_ranges_with_options,
-    format_split_with_color, format_with_color, parse_format_patch_metadata, parse_with_options,
+    ByteFileStat, ByteFormatPatchMetadata, ByteString, Format,
+    format_grouped_line_ranges_with_options, format_split_with_color, format_with_color,
+    parse_bytes_with_options, parse_format_patch_metadata_bytes,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
@@ -117,7 +118,7 @@ impl FileFilter {
         Ok(Self { excludes, includes })
     }
 
-    fn includes(&self, path: &str) -> bool {
+    fn includes_bytes(&self, path: &[u8]) -> bool {
         !matches_path(&self.excludes, path)
             && self
                 .includes
@@ -129,34 +130,40 @@ impl FileFilter {
 fn read_patterns(
     inline: &[String],
     files: &[PathBuf],
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut patterns = inline.to_vec();
+) -> Result<Vec<ByteString>, Box<dyn std::error::Error>> {
+    let mut patterns = inline
+        .iter()
+        .map(|pattern| ByteString::new(pattern.as_bytes().to_vec()))
+        .collect::<Vec<_>>();
     for path in files {
-        let contents = std::fs::read_to_string(path)?;
-        patterns.extend(
-            contents
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned),
-        );
+        let contents = std::fs::read(path)?;
+        for line in contents.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let pattern = ByteString::new(line.to_vec());
+            if !pattern.glob_key().trim().is_empty() {
+                patterns.push(pattern);
+            }
+        }
     }
     Ok(patterns)
 }
 
-fn build_glob_set(patterns: &[String]) -> Result<GlobSet, Box<dyn std::error::Error>> {
+fn build_glob_set(patterns: &[ByteString]) -> Result<GlobSet, Box<dyn std::error::Error>> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        builder.add(Glob::new(pattern)?);
+        builder.add(Glob::new(&pattern.glob_key())?);
     }
     Ok(builder.build()?)
 }
 
-fn matches_path(patterns: &GlobSet, path: &str) -> bool {
-    patterns.is_match(path)
+fn matches_path(patterns: &GlobSet, path: &[u8]) -> bool {
+    patterns.is_match(ByteString::new(path.to_vec()).glob_key())
         || path
-            .rsplit('/')
+            .rsplit(|byte| *byte == b'/')
             .next()
-            .is_some_and(|basename| patterns.is_match(basename))
+            .is_some_and(|basename| {
+                patterns.is_match(ByteString::new(basename.to_vec()).glob_key())
+            })
 }
 
 fn main() {
@@ -175,16 +182,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--stderr can only be used with --format text".into());
     }
     let file_filter = FileFilter::new(&args)?;
-    let mut patch = String::new();
-    if args.file == "-" {
-        io::stdin().read_to_string(&mut patch)?;
+    let patch_bytes = if args.file == "-" {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        bytes
     } else {
-        patch = std::fs::read_to_string(PathBuf::from(args.file))?;
-    }
+        std::fs::read(PathBuf::from(args.file))?
+    };
     let parse_patch_metadata = args.parse_patch || args.parse_git_format_patch;
     let format_patch = if args.parse_git_format_patch {
-        let metadata = parse_format_patch_metadata(&patch);
-        if metadata.envelope.is_empty() {
+        let metadata = parse_format_patch_metadata_bytes(&patch_bytes);
+        if metadata.envelope.as_bytes().is_empty() {
             return Err("--parse-git-format-patch requires a format-patch envelope line".into());
         }
         Some(metadata)
@@ -197,8 +205,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Format::Table
     };
-    let mut files = parse_with_options(&patch, args.show_actual_diffs, parse_patch_metadata);
-    files.retain(|file| file_filter.includes(&file.path));
+    let mut files =
+        parse_bytes_with_options(&patch_bytes, args.show_actual_diffs, parse_patch_metadata);
+    files.retain(|file| file_filter.includes_bytes(file.path.as_bytes()));
+    let display_files = files
+        .iter()
+        .map(ByteFileStat::to_file_stat)
+        .collect::<Vec<_>>();
     let output_is_terminal = if args.output.is_some() {
         false
     } else if args.stderr {
@@ -213,10 +226,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
     );
     if args.format == OutputFormat::Text && args.stderr {
-        let (paths, mut counts) = format_split_with_color(&files, output_format, color);
+        let (paths, mut counts) = format_split_with_color(&display_files, output_format, color);
         if args.show_line_ranges {
             counts.push_str(&format_grouped_line_ranges_with_options(
-                &files,
+                &display_files,
                 args.include_tsv_header,
                 args.show_actual_diffs,
             ));
@@ -232,10 +245,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let output = match args.format {
         OutputFormat::Text => {
             let mut output = format_patch_metadata_text(format_patch.as_ref());
-            output.push_str(&format_with_color(&files, output_format, color));
+            output.push_str(&format_with_color(&display_files, output_format, color));
             if args.show_line_ranges {
                 output.push_str(&format_grouped_line_ranges_with_options(
-                    &files,
+                    &display_files,
                     args.include_tsv_header,
                     args.show_actual_diffs,
                 ));
@@ -244,7 +257,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         OutputFormat::Json => {
             let json = if let Some(metadata) = format_patch.as_ref() {
-                serde_json::to_string_pretty(&FormatPatchReport {
+                serde_json::to_string_pretty(&ByteFormatPatchReport {
                     format_patch: metadata,
                     files: &files,
                 })?
@@ -258,7 +271,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         OutputFormat::JsonLines => serialize_json_lines(&files, format_patch.as_ref())?,
         OutputFormat::Yaml => {
             if let Some(metadata) = format_patch.as_ref() {
-                serde_yaml::to_string(&FormatPatchReport {
+                serde_yaml::to_string(&ByteFormatPatchReport {
                     format_patch: metadata,
                     files: &files,
                 })?
@@ -272,24 +285,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[derive(serde::Serialize)]
-struct FormatPatchReport<'a> {
-    format_patch: &'a FormatPatchMetadata,
-    files: &'a [FileStat],
-}
-
-#[derive(serde::Serialize)]
 struct FormatPatchMetadataRecord<'a> {
-    format_patch: &'a FormatPatchMetadata,
+    format_patch: &'a ByteFormatPatchMetadata,
 }
 
 #[derive(serde::Serialize)]
 struct FormatPatchFileRecord<'a> {
-    file: &'a FileStat,
+    file: &'a ByteFileStat,
 }
 
 fn serialize_json_lines(
-    files: &[FileStat],
-    format_patch: Option<&FormatPatchMetadata>,
+    files: &[ByteFileStat],
+    format_patch: Option<&ByteFormatPatchMetadata>,
 ) -> Result<String, serde_json::Error> {
     let mut output = String::new();
     if let Some(metadata) = format_patch {
@@ -309,22 +316,28 @@ fn serialize_json_lines(
     Ok(output)
 }
 
-fn format_patch_metadata_text(metadata: Option<&FormatPatchMetadata>) -> String {
+#[derive(serde::Serialize)]
+struct ByteFormatPatchReport<'a> {
+    format_patch: &'a ByteFormatPatchMetadata,
+    files: &'a [ByteFileStat],
+}
+
+fn format_patch_metadata_text(metadata: Option<&ByteFormatPatchMetadata>) -> String {
     let Some(metadata) = metadata else {
         return String::new();
     };
     let mut output = String::new();
-    output.push_str(&metadata.envelope);
+    output.push_str(&metadata.envelope.display_lossless());
     output.push('\n');
     for header in &metadata.headers {
-        output.push_str(&header.name);
+        output.push_str(&header.name.display_lossless());
         output.push_str(": ");
-        output.push_str(&header.value);
+        output.push_str(&header.value.display_lossless());
         output.push('\n');
     }
-    if !metadata.message.is_empty() {
+    if !metadata.message.as_bytes().is_empty() {
         output.push('\n');
-        output.push_str(&metadata.message);
+        output.push_str(&metadata.message.display_lossless());
         output.push('\n');
     }
     output.push('\n');
