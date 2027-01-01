@@ -742,7 +742,7 @@ pub fn parse_format_patch_metadata(input: &str) -> FormatPatchMetadata {
     };
 
     let mut headers: Vec<FormatPatchHeader> = Vec::new();
-    while let Some(line) = lines.next() {
+    for line in lines.by_ref() {
         if line.is_empty() {
             break;
         }
@@ -1359,7 +1359,13 @@ mod tests {
         new_ranges: &[(usize, usize)],
     ) -> FileStat {
         file_stat_with_named_ranges(
-            path, additions, deletions, binary, path, path, old_ranges, new_ranges,
+            path,
+            additions,
+            deletions,
+            binary,
+            (path, path),
+            old_ranges,
+            new_ranges,
         )
     }
 
@@ -1368,11 +1374,11 @@ mod tests {
         additions: usize,
         deletions: usize,
         binary: bool,
-        a: &str,
-        b: &str,
+        paths: (&str, &str),
         old_ranges: &[(usize, usize)],
         new_ranges: &[(usize, usize)],
     ) -> FileStat {
+        let (a, b) = paths;
         let mut file = file_stat(path, additions, deletions, binary);
         file.ranges = old_ranges
             .iter()
@@ -1821,8 +1827,7 @@ mod tests {
             0,
             1,
             false,
-            "deleted.txt",
-            "/dev/null",
+            ("deleted.txt", "/dev/null"),
             &[(1, 1)],
             &[],
         )]
@@ -1834,8 +1839,7 @@ mod tests {
             1,
             0,
             false,
-            "/dev/null",
-            "new.txt",
+            ("/dev/null", "new.txt"),
             &[],
             &[(1, 1)],
         )]
@@ -1866,8 +1870,7 @@ mod tests {
             1,
             0,
             false,
-            "orphan.txt",
-            "",
+            ("orphan.txt", ""),
             &[],
             &[(1, 1)],
         )]
@@ -1892,8 +1895,7 @@ mod tests {
             1,
             0,
             false,
-            "old name.txt",
-            "new name.txt",
+            ("old name.txt", "new name.txt"),
             &[],
             &[(1, 1)],
         )]
